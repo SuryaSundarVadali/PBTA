@@ -1,0 +1,13 @@
+[package]
+name = "pbta-signer"
+version.workspace = true
+edition.workspace = true
+description = "FROST threshold signing implementation for PBTA"
+
+[dependencies]
+pbta-types = { path = "../pbta-types" }
+frost-secp256k1 = "=3.0.0"
+alloy-primitives = "=1.7.3"
+
+[dev-dependencies]
+rand = "=0.8.5"

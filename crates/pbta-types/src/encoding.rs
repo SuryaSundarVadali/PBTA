@@ -1,4 +1,3 @@
-
 use crate::AuthorizationV1;
 
 /// Size of one standard ABI word in bytes.
@@ -10,8 +9,7 @@ pub const AUTHORIZATION_FIELD_COUNT: usize = 13;
 /// Total length of the ABI-encoded AuthorizationV1 body.
 ///
 /// 13 fields * 32 bytes = 416 bytes.
-pub const AUTHORIZATION_BODY_LENGTH: usize =
-    AUTHORIZATION_FIELD_COUNT * ABI_WORD_BYTES;
+pub const AUTHORIZATION_BODY_LENGTH: usize = AUTHORIZATION_FIELD_COUNT * ABI_WORD_BYTES;
 
 /// Encodes AuthorizationV1 into its canonical ABI body.
 ///
@@ -24,101 +22,47 @@ pub const AUTHORIZATION_BODY_LENGTH: usize =
 ///
 /// This function does NOT prepend the PBTA-v1 domain tag.
 /// Domain separation and hashing are implemented separately.
-pub fn encode_authorization_body(
-    auth: &AuthorizationV1,
-) -> [u8; AUTHORIZATION_BODY_LENGTH] {
+pub fn encode_authorization_body(auth: &AuthorizationV1) -> [u8; AUTHORIZATION_BODY_LENGTH] {
     let mut encoded = [0u8; AUTHORIZATION_BODY_LENGTH];
 
     // Word 0: protocol_version (uint16)
-    write_padded_word(
-        &mut encoded,
-        0,
-        &auth.protocol_version.to_be_bytes(),
-    );
+    write_padded_word(&mut encoded, 0, &auth.protocol_version.to_be_bytes());
 
     // Word 1: chain_id (uint256)
-    write_padded_word(
-        &mut encoded,
-        1,
-        &auth.chain_id.to_be_bytes::<32>(),
-    );
+    write_padded_word(&mut encoded, 1, &auth.chain_id.to_be_bytes::<32>());
 
     // Word 2: executor_contract (address)
-    write_padded_word(
-        &mut encoded,
-        2,
-        auth.executor_contract.as_slice(),
-    );
+    write_padded_word(&mut encoded, 2, auth.executor_contract.as_slice());
 
     // Word 3: group_key_id (bytes32)
-    write_padded_word(
-        &mut encoded,
-        3,
-        auth.group_key_id.as_slice(),
-    );
+    write_padded_word(&mut encoded, 3, auth.group_key_id.as_slice());
 
     // Word 4: epoch (uint64)
-    write_padded_word(
-        &mut encoded,
-        4,
-        &auth.epoch.to_be_bytes(),
-    );
+    write_padded_word(&mut encoded, 4, &auth.epoch.to_be_bytes());
 
     // Word 5: workflow_root (bytes32)
-    write_padded_word(
-        &mut encoded,
-        5,
-        auth.workflow_root.as_slice(),
-    );
+    write_padded_word(&mut encoded, 5, auth.workflow_root.as_slice());
 
     // Word 6: step_index (uint32)
-    write_padded_word(
-        &mut encoded,
-        6,
-        &auth.step_index.to_be_bytes(),
-    );
+    write_padded_word(&mut encoded, 6, &auth.step_index.to_be_bytes());
 
     // Word 7: action_hash (bytes32)
-    write_padded_word(
-        &mut encoded,
-        7,
-        auth.action_hash.as_slice(),
-    );
+    write_padded_word(&mut encoded, 7, auth.action_hash.as_slice());
 
     // Word 8: policy_id (bytes32)
-    write_padded_word(
-        &mut encoded,
-        8,
-        auth.policy_id.as_slice(),
-    );
+    write_padded_word(&mut encoded, 8, auth.policy_id.as_slice());
 
     // Word 9: input_commitment_root (bytes32)
-    write_padded_word(
-        &mut encoded,
-        9,
-        auth.input_commitment_root.as_slice(),
-    );
+    write_padded_word(&mut encoded, 9, auth.input_commitment_root.as_slice());
 
     // Word 10: session_id (bytes32)
-    write_padded_word(
-        &mut encoded,
-        10,
-        auth.session_id.as_slice(),
-    );
+    write_padded_word(&mut encoded, 10, auth.session_id.as_slice());
 
     // Word 11: expected_state_version (uint64)
-    write_padded_word(
-        &mut encoded,
-        11,
-        &auth.expected_state_version.to_be_bytes(),
-    );
+    write_padded_word(&mut encoded, 11, &auth.expected_state_version.to_be_bytes());
 
     // Word 12: expiry (uint64)
-    write_padded_word(
-        &mut encoded,
-        12,
-        &auth.expiry.to_be_bytes(),
-    );
+    write_padded_word(&mut encoded, 12, &auth.expiry.to_be_bytes());
 
     encoded
 }
@@ -169,10 +113,7 @@ mod tests {
         }
     }
 
-    fn get_word(
-        encoded: &[u8; AUTHORIZATION_BODY_LENGTH],
-        index: usize,
-    ) -> &[u8] {
+    fn get_word(encoded: &[u8; AUTHORIZATION_BODY_LENGTH], index: usize) -> &[u8] {
         let start = index * ABI_WORD_BYTES;
         let end = start + ABI_WORD_BYTES;
 
@@ -196,28 +137,15 @@ mod tests {
         let encoded = encode_authorization_body(&auth);
 
         // Word 0: protocol_version (uint16)
-        assert_eq!(
-            &get_word(&encoded, 0)[30..32],
-            &[0x12, 0x34]
-        );
-        assert!(get_word(&encoded, 0)[..30]
-            .iter()
-            .all(|b| *b == 0));
+        assert_eq!(&get_word(&encoded, 0)[30..32], &[0x12, 0x34]);
+        assert!(get_word(&encoded, 0)[..30].iter().all(|b| *b == 0));
 
         // Word 1: chain_id (uint256)
-        assert_eq!(
-            &get_word(&encoded, 1)[24..32],
-            &[1, 2, 3, 4, 5, 6, 7, 8]
-        );
+        assert_eq!(&get_word(&encoded, 1)[24..32], &[1, 2, 3, 4, 5, 6, 7, 8]);
 
         // Word 2: executor_contract (address)
-        assert!(get_word(&encoded, 2)[..12]
-            .iter()
-            .all(|b| *b == 0));
-        assert_eq!(
-            &get_word(&encoded, 2)[12..32],
-            &[0x11; 20]
-        );
+        assert!(get_word(&encoded, 2)[..12].iter().all(|b| *b == 0));
+        assert_eq!(&get_word(&encoded, 2)[12..32], &[0x11; 20]);
 
         // Word 3: group_key_id
         assert_eq!(get_word(&encoded, 3), &[0x22; 32]);
@@ -225,18 +153,14 @@ mod tests {
         // Word 4: epoch (uint64)
         assert_eq!(
             &get_word(&encoded, 4)[24..32],
-            &[0x31, 0x32, 0x33, 0x34,
-              0x35, 0x36, 0x37, 0x38]
+            &[0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38]
         );
 
         // Word 5: workflow_root
         assert_eq!(get_word(&encoded, 5), &[0x33; 32]);
 
         // Word 6: step_index (uint32)
-        assert_eq!(
-            &get_word(&encoded, 6)[28..32],
-            &[0x41, 0x42, 0x43, 0x44]
-        );
+        assert_eq!(&get_word(&encoded, 6)[28..32], &[0x41, 0x42, 0x43, 0x44]);
 
         // Word 7: action_hash
         assert_eq!(get_word(&encoded, 7), &[0x44; 32]);
@@ -253,15 +177,13 @@ mod tests {
         // Word 11: expected_state_version (uint64)
         assert_eq!(
             &get_word(&encoded, 11)[24..32],
-            &[0x51, 0x52, 0x53, 0x54,
-              0x55, 0x56, 0x57, 0x58]
+            &[0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58]
         );
 
         // Word 12: expiry (uint64)
         assert_eq!(
             &get_word(&encoded, 12)[24..32],
-            &[0x61, 0x62, 0x63, 0x64,
-              0x65, 0x66, 0x67, 0x68]
+            &[0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68]
         );
     }
 
@@ -273,9 +195,6 @@ mod tests {
 
         let encoded = encode_authorization_body(&auth);
 
-        assert_eq!(
-            get_word(&encoded, 1),
-            &[0xff; 32]
-        );
+        assert_eq!(get_word(&encoded, 1), &[0xff; 32]);
     }
 }

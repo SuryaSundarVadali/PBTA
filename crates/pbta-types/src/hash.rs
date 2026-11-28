@@ -1,11 +1,7 @@
-
 use alloy_primitives::{keccak256, B256};
 
 use crate::authorization::AuthorizationV1;
-use crate::encoding::{
-    encode_authorization_body,
-    AUTHORIZATION_BODY_LENGTH,
-};
+use crate::encoding::{encode_authorization_body, AUTHORIZATION_BODY_LENGTH};
 
 /// Exact PBTA authorization domain-separation tag.
 ///
@@ -36,12 +32,10 @@ pub fn encode_authorization_preimage(
     let domain_length = AUTHORIZATION_DOMAIN_TAG.len();
 
     // Insert the seven-byte domain tag.
-    preimage[..domain_length]
-        .copy_from_slice(AUTHORIZATION_DOMAIN_TAG);
+    preimage[..domain_length].copy_from_slice(AUTHORIZATION_DOMAIN_TAG);
 
     // Append the 416-byte authorization body.
-    preimage[domain_length..]
-        .copy_from_slice(&body);
+    preimage[domain_length..].copy_from_slice(&body);
 
     preimage
 }
@@ -53,9 +47,7 @@ pub fn encode_authorization_preimage(
 /// keccak256("PBTA-v1" || ABI_ENCODED_AUTHORIZATION)
 ///
 /// Returns a fixed-width 32-byte Ethereum Keccak-256 hash.
-pub fn authorization_digest(
-    auth: &AuthorizationV1,
-) -> B256 {
+pub fn authorization_digest(auth: &AuthorizationV1) -> B256 {
     let preimage = encode_authorization_preimage(auth);
 
     keccak256(preimage)
@@ -92,10 +84,7 @@ mod tests {
         let preimage = encode_authorization_preimage(&auth);
 
         assert_eq!(preimage.len(), 423);
-        assert_eq!(
-            preimage.len(),
-            AUTHORIZATION_PREIMAGE_LENGTH
-        );
+        assert_eq!(preimage.len(), AUTHORIZATION_PREIMAGE_LENGTH);
     }
 
     #[test]
@@ -104,10 +93,7 @@ mod tests {
 
         let preimage = encode_authorization_preimage(&auth);
 
-        assert_eq!(
-            &preimage[..7],
-            b"PBTA-v1"
-        );
+        assert_eq!(&preimage[..7], b"PBTA-v1");
     }
 
     #[test]
@@ -118,10 +104,7 @@ mod tests {
 
         let preimage = encode_authorization_preimage(&auth);
 
-        assert_eq!(
-            &preimage[7..],
-            &body[..]
-        );
+        assert_eq!(&preimage[7..], &body[..]);
     }
 
     #[test]
@@ -131,13 +114,8 @@ mod tests {
         // This is Keccak-256, not NIST SHA3-256.
 
         let expected = B256::from([
-            0x4e, 0x03, 0x65, 0x7a,
-            0xea, 0x45, 0xa9, 0x4f,
-            0xc7, 0xd4, 0x7b, 0xa8,
-            0x26, 0xc8, 0xd6, 0x67,
-            0xc0, 0xd1, 0xe6, 0xe3,
-            0x3a, 0x64, 0xa0, 0x36,
-            0xec, 0x44, 0xf5, 0x8f,
+            0x4e, 0x03, 0x65, 0x7a, 0xea, 0x45, 0xa9, 0x4f, 0xc7, 0xd4, 0x7b, 0xa8, 0x26, 0xc8,
+            0xd6, 0x67, 0xc0, 0xd1, 0xe6, 0xe3, 0x3a, 0x64, 0xa0, 0x36, 0xec, 0x44, 0xf5, 0x8f,
             0xa1, 0x2d, 0x6c, 0x45,
         ]);
 

@@ -1,7 +1,7 @@
-
 [workspace]
 members = [
     "crates/pbta-types",
+    "crates/pbta-signer",
 ]
 resolver = "2"
 

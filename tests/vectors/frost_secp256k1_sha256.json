@@ -1,0 +1,38 @@
+
+{
+  "schema_version": 1,
+  "name": "PBTA Authorization FROST 3-of-5 Test Vector",
+  "ciphersuite": "FROST-secp256k1-SHA256-v1",
+  "library": {
+    "crate": "frost-secp256k1",
+    "version": "3.0.0"
+  },
+  "configuration": {
+    "total_participants": 5,
+    "threshold": 3,
+    "signing_participant_ids": ["1", "2", "3"],
+    "key_generation": "trusted-dealer",
+    "purpose": "development-only"
+  },
+  "message": "0x6c7a19f6aae17deaccd4e8a59f494f25f605b90b6c11384096118485b692e15b",
+  "group_public_key": "0x0394852e45c11483bfce239a00c31a2a9db8257b782d426f38948f0f94e10a90dc",
+  "signature": "0x02bb5f791bd1a87f1c1e1b6e99f4354115983975db66218104d5304b20dc1347fce3ec5e877f571fd60989ae5267291112c20c16c40ee4ed56841e6a59a2ff5dd5",
+  "signature_components": {
+    "R_encoded": "0x02bb5f791bd1a87f1c1e1b6e99f4354115983975db66218104d5304b20dc1347fc",
+    "z_encoded": "0xe3ec5e877f571fd60989ae5267291112c20c16c40ee4ed56841e6a59a2ff5dd5"
+  },
+  "encoding": "R_encoded || z_encoded",
+  "lengths_bytes": {
+    "message": 32,
+    "group_public_key": 33,
+    "R_encoded": 33,
+    "z_encoded": 32,
+    "signature": 65
+  },
+  "limitations": [
+    "Development-only trusted-dealer key generation.",
+    "No distributed key generation was performed.",
+    "The sample AuthorizationV1 group_key_id is a placeholder and has not been derived from this group public key.",
+    "This fixture contains public verification material only."
+  ]
+}

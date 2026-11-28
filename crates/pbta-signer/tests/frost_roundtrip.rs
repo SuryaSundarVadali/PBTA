@@ -138,6 +138,59 @@ fn frost_3_of_5_signs_pbta_authorization_digest() {
             .expect("FROST signature aggregation failed");
 
     // -------------------------------------------------
+    // 7.1 Serialize the FROST signature and group key
+    // -------------------------------------------------
+
+    let signature_bytes = group_signature
+        .serialize()
+        .expect("Signature serialization failed");
+
+    let public_key_bytes = public_key_package
+        .verifying_key()
+        .serialize()
+        .expect("Group public key serialization failed");
+
+    // RFC 9591 secp256k1 encoding:
+    // 33-byte compressed R + 32-byte scalar z.
+
+    assert_eq!(signature_bytes.len(), 65);
+    assert_eq!(public_key_bytes.len(), 33);
+
+    // -------------------------------------------------
+    // 7.2 Deserialize and verify the signature
+    // -------------------------------------------------
+
+    let decoded_signature =
+        frost::Signature::deserialize(&signature_bytes).expect("Signature deserialization failed");
+
+    assert_eq!(decoded_signature, group_signature);
+
+    public_key_package
+        .verifying_key()
+        .verify(message, &decoded_signature)
+        .expect("Serialized signature verification failed");
+
+    fn to_hex(data: &[u8]) -> String {
+        use std::fmt::Write;
+
+        let mut output = String::with_capacity(data.len() * 2);
+
+        for byte in data {
+            write!(&mut output, "{byte:02x}").expect("Writing to String cannot fail");
+        }
+
+        output
+    }
+
+    println!("FROST VERIFICATION VECTOR");
+
+    println!("MESSAGE=0x{}", to_hex(message));
+
+    println!("GROUP_PUBLIC_KEY=0x{}", to_hex(&public_key_bytes));
+
+    println!("SIGNATURE=0x{}", to_hex(&signature_bytes));
+
+    // -------------------------------------------------
     // 8. Verify the aggregated Schnorr signature
     // -------------------------------------------------
 

@@ -27,6 +27,8 @@ contract PBTAWorkflowHarness {
         require(count <= MAX_TEST_WORKFLOW_STEPS, "Test workflow too large");
         require(requestedStepIndex < count, "Invalid step index");
 
+        // Safe: count is bounded by MAX_TEST_WORKFLOW_STEPS (256) above.
+        // forge-lint: disable-next-line(unsafe-typecast)
         uint32 stepCount = uint32(count);
 
         (bytes32[][] memory levels, uint256 depth) = _buildTreeLevels(actionHashes, stepCount);
@@ -58,8 +60,12 @@ contract PBTAWorkflowHarness {
 
         for (uint256 i = 0; i < paddedSize; ++i) {
             if (i < uint256(stepCount)) {
+                // Safe: i is bounded by the test harness workflow size.
+                // forge-lint: disable-next-line(unsafe-typecast)
                 levels[0][i] = PBTAWorkflow.hashWorkflowLeaf(uint32(i), actionHashes[i]);
             } else {
+                // Safe: i is bounded by the test harness workflow size.
+                // forge-lint: disable-next-line(unsafe-typecast)
                 levels[0][i] = PBTAWorkflow.hashPaddingLeaf(uint32(i));
             }
         }

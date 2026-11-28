@@ -251,6 +251,7 @@ library FROSTVerifier {
             bytes32 xorBlock = bytes32(uint256(b0) ^ uint256(previous));
 
             // Safe: ell <= 255 is enforced before entering this loop.
+            // Therefore, i cannot exceed 255.
             // forge-lint: disable-next-line(unsafe-typecast)
             previous = sha256(abi.encodePacked(xorBlock, uint8(i), dstPrime));
 

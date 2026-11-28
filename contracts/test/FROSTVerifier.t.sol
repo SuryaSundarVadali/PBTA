@@ -28,7 +28,7 @@ contract FROSTVerifierTest is Test {
     // Test 1: Verify Actual Rust FROST Signature
     // -----------------------------------------------------
 
-    function testVerifiesRustFrostReferenceVector() public {
+    function testVerifiesRustFrostReferenceVector() public pure {
         bool valid = FROSTVerifier.verify(MESSAGE, PX, PY, RX, RY, Z);
 
         assertTrue(valid, "Rust FROST signature rejected");
@@ -38,7 +38,7 @@ contract FROSTVerifierTest is Test {
     // Test 2: Modified Message
     // -----------------------------------------------------
 
-    function testRejectsModifiedMessage() public {
+    function testRejectsModifiedMessage() public pure{
         bytes32 modifiedMessage = bytes32(uint256(MESSAGE) ^ 1);
 
         bool valid = FROSTVerifier.verify(modifiedMessage, PX, PY, RX, RY, Z);
@@ -50,7 +50,7 @@ contract FROSTVerifierTest is Test {
     // Test 3: Modified Signature Scalar
     // -----------------------------------------------------
 
-    function testRejectsModifiedScalar() public {
+    function testRejectsModifiedScalar() public pure {
         bool valid = FROSTVerifier.verify(MESSAGE, PX, PY, RX, RY, Z + 1);
 
         assertFalse(valid);
@@ -60,7 +60,7 @@ contract FROSTVerifierTest is Test {
     // Test 4: Scalar Outside Group Order
     // -----------------------------------------------------
 
-    function testRejectsOutOfRangeScalar() public {
+    function testRejectsOutOfRangeScalar() public pure {
         bool valid = FROSTVerifier.verify(MESSAGE, PX, PY, RX, RY, GROUP_ORDER);
 
         assertFalse(valid);
@@ -70,7 +70,7 @@ contract FROSTVerifierTest is Test {
     // Test 5: Invalid R Coordinate
     // -----------------------------------------------------
 
-    function testRejectsInvalidRPoint() public {
+    function testRejectsInvalidRPoint() public pure {
         bool valid = FROSTVerifier.verify(MESSAGE, PX, PY, RX, FIELD_MODULUS, Z);
 
         assertFalse(valid);
@@ -80,7 +80,7 @@ contract FROSTVerifierTest is Test {
     // Test 6: Unsupported Public Key X Coordinate
     // -----------------------------------------------------
 
-    function testRejectsPublicKeyXOutsideEcrecoverRange() public {
+    function testRejectsPublicKeyXOutsideEcrecoverRange() public pure {
         bool valid = FROSTVerifier.verify(MESSAGE, GROUP_ORDER, PY, RX, RY, Z);
 
         assertFalse(valid);
@@ -90,7 +90,7 @@ contract FROSTVerifierTest is Test {
     // Test 7: Invalid Public Key Point
     // -----------------------------------------------------
 
-    function testRejectsInvalidPublicKeyPoint() public {
+    function testRejectsInvalidPublicKeyPoint() public pure {
         bool valid = FROSTVerifier.verify(MESSAGE, PX, FIELD_MODULUS, RX, RY, Z);
 
         assertFalse(valid);
@@ -100,7 +100,7 @@ contract FROSTVerifierTest is Test {
     // Test 8: Valid Signature Gas Measurement
     // -----------------------------------------------------
 
-    function testGasVerification() public {
+    function testGasVerification() public pure {
         bool valid = FROSTVerifier.verify(MESSAGE, PX, PY, RX, RY, Z);
 
         assertTrue(valid);

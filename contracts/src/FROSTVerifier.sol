@@ -142,9 +142,9 @@ library FROSTVerifier {
     {
         bytes memory compressedR = abi.encodePacked(uint8(2 + (ry & 1)), bytes32(rx));
 
-        bytes memory compressedPK = abi.encodePacked(uint8(2 + (py & 1)), bytes32(px));
+        bytes memory compressedPk = abi.encodePacked(uint8(2 + (py & 1)), bytes32(px));
 
-        bytes memory challengePreimage = abi.encodePacked(compressedR, compressedPK, message);
+        bytes memory challengePreimage = abi.encodePacked(compressedR, compressedPk, message);
 
         return _hashToScalar(challengePreimage);
     }

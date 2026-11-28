@@ -54,7 +54,7 @@ fn frost_3_of_5_signs_pbta_authorization_digest() {
         MAX_SIGNERS,
         SIGNING_THRESHOLD,
         frost::keys::IdentifierList::Default,
-        &mut rng,
+        rng,
     )
     .expect("FROST trusted-dealer key generation failed");
 

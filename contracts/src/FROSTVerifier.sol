@@ -42,8 +42,8 @@ library FROSTVerifier {
     /// @param message The exact 32-byte PBTA authorization digest.
     /// @param px Group public key X coordinate.
     /// @param py Group public key Y coordinate.
-    /// @param rx Signature commitment point X coordinate.
-    /// @param ry Signature commitment point Y coordinate.
+    /// @param rx Signature commitment point R X coordinate.
+    /// @param ry Signature commitment point R Y coordinate.
     /// @param z Signature scalar.
     ///
     /// @return valid Whether the signature is valid.
@@ -52,27 +52,59 @@ library FROSTVerifier {
         pure
         returns (bool valid)
     {
-        // 1. Validate group public key.
-        // Its X coordinate must also be a valid ecrecover r.
+        // 1. Validate the group public key.
+        // The X coordinate must also satisfy the ecrecover restriction.
         if (!_isValidPublicKey(px, py)) {
             return false;
         }
 
-        // 2. Validate signature commitment point R.
+        // 2. Validate the signature commitment point R.
         if (!_isOnCurve(rx, ry)) {
             return false;
         }
 
         // 3. Validate the signature scalar.
-        // RFC scalar range is [0, GROUP_ORDER - 1].
+        // Valid scalar range: 0 <= z < GROUP_ORDER.
         if (z >= GROUP_ORDER) {
             return false;
         }
 
-        // 4. Calculate the exact RFC 9591 challenge.
+        // 4. Calculate the RFC 9591 FROST challenge.
         uint256 challenge = _challenge(rx, ry, px, py, message);
 
-        // 5. Calculate the address of -R.
+        // 5. Verify the Schnorr signature point equation.
+        //
+        // Original equation:
+        //     zG = R + challenge * PK
+        //
+        // Rearranged equation:
+        //     challenge * PK - zG = -R
+        //
+        // The helper handles the ecrecover construction,
+        // including the special case where challenge == 0.
+        return _verifyPointEquation(px, py, rx, ry, z, challenge);
+    }
+
+    // -----------------------------------------------------
+    // Schnorr Point Equation
+    // -----------------------------------------------------
+
+    /// @dev Verify the equation:
+    ///
+    ///     zG = R + challenge * PK
+    ///
+    /// Rearranged:
+    ///
+    ///     challenge * PK - zG = -R
+    ///
+    /// The ecrecover construction calculates the left-hand
+    /// side as a point address.
+    function _verifyPointEquation(uint256 px, uint256 py, uint256 rx, uint256 ry, uint256 z, uint256 challenge)
+        internal
+        pure
+        returns (bool)
+    {
+        // Calculate address(-R).
         address negativeR = _pointAddress(rx, FIELD_MODULUS - ry);
 
         // Fail closed on the zero-address edge case.
@@ -80,16 +112,17 @@ library FROSTVerifier {
             return false;
         }
 
-        // 6. Calculate address(-zG + challenge*PK).
         address calculatedPoint;
 
         if (challenge == 0) {
-            // The ecrecover construction needs a nonzero
-            // ECDSA s parameter. Handle challenge == 0 by:
+            // ecrecover requires a nonzero s parameter.
             //
-            // -(z+1)G + G = -zG.
+            // Therefore:
             //
-            // This preserves the required group equation.
+            // -(z + 1)G + G = -zG
+            //
+            // This preserves the required point equation.
+
             uint256 adjustedZ = addmod(z, 1, GROUP_ORDER);
 
             calculatedPoint = _ecmulmuladd(adjustedZ, GENERATOR_X, GENERATOR_Y, 1);
@@ -97,7 +130,6 @@ library FROSTVerifier {
             calculatedPoint = _ecmulmuladd(z, px, py, challenge);
         }
 
-        // 7. Check the resulting point-address equality.
         return (calculatedPoint != address(0) && calculatedPoint == negativeR);
     }
 
@@ -258,7 +290,7 @@ library FROSTVerifier {
     /// address(-scalarG * G + scalarP * P)
     ///
     /// Using the ecrecover precompile.
-    function _ecmulmuladd(uint256 scalarG, uint256 x, uint256 y, uint256 scalarP) private pure returns (address) {
+    function _ecmulmuladd(uint256 scalarG, uint256 x, uint256 y, uint256 scalarP) internal pure returns (address) {
         uint256 recoveredHash = mulmod(scalarG, x, GROUP_ORDER);
 
         uint256 recoveredS = mulmod(scalarP, x, GROUP_ORDER);

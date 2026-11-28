@@ -38,7 +38,7 @@ contract FROSTVerifierTest is Test {
     // Test 2: Modified Message
     // -----------------------------------------------------
 
-    function testRejectsModifiedMessage() public pure{
+    function testRejectsModifiedMessage() public pure {
         bytes32 modifiedMessage = bytes32(uint256(MESSAGE) ^ 1);
 
         bool valid = FROSTVerifier.verify(modifiedMessage, PX, PY, RX, RY, Z);
@@ -97,7 +97,45 @@ contract FROSTVerifierTest is Test {
     }
 
     // -----------------------------------------------------
-    // Test 8: Valid Signature Gas Measurement
+    // Test 8: RFC 9380 Appendix K.1 - Empty Message
+    // -----------------------------------------------------
+
+    function testExpandMessageXmdMatchesRfc9380EmptyMessage() public pure {
+        bytes memory actual =
+            FROSTVerifier._expandMessageXmd(bytes(""), bytes("QUUX-V01-CS02-with-expander-SHA256-128"), 32);
+
+        bytes memory expected = hex"68a985b87eb6b46952128911f2a4412bbc302a9d759667f87f7a21d803f07235";
+
+        assertEq(actual.length, 32);
+        assertEq(keccak256(actual), keccak256(expected));
+    }
+
+    // -----------------------------------------------------
+    // Test 9: RFC 9380 Appendix K.1 - Message "abc"
+    // -----------------------------------------------------
+
+    function testExpandMessageXmdMatchesRfc9380Abc() public pure {
+        bytes memory actual =
+            FROSTVerifier._expandMessageXmd(bytes("abc"), bytes("QUUX-V01-CS02-with-expander-SHA256-128"), 32);
+
+        bytes memory expected = hex"d8ccab23b5985ccea865c6c97b6e5b8350e794e603b4b97902f53a8a0d605615";
+
+        assertEq(actual.length, 32);
+        assertEq(keccak256(actual), keccak256(expected));
+    }
+
+    // -----------------------------------------------------
+    // Test 10: FROST Challenge Reference Value
+    // -----------------------------------------------------
+
+    function testFrostChallengeMatchesIndependentReference() public pure {
+        uint256 actual = FROSTVerifier._challenge(RX, RY, PX, PY, MESSAGE);
+
+        assertEq(actual, 0xd0d23b7d4542e0221679f4579dd36572a3ca3d5aecba005463502752113e2bd5, "FROST challenge mismatch");
+    }
+
+    // -----------------------------------------------------
+    // Test 11: Valid Signature Gas Measurement
     // -----------------------------------------------------
 
     function testGasVerification() public pure {

@@ -1,0 +1,11 @@
+
+[package]
+name = "pbta-types"
+version.workspace = true
+edition.workspace = true
+description = "Shared protocol types for Policy-Bound Threshold Authorization"
+
+[dependencies]
+alloy-primitives = "=1.7.3"
+
+[dev-dependencies]

@@ -34,6 +34,13 @@ contract PBTAExecutorTest is Test {
 
     uint256 internal constant FROST_VECTOR_PY = 0xba0ce3919d2be02ae02171959cae1560f42db9375fe5eb24d12da9fdae0dcc4f;
 
+    uint256 internal constant END_TO_END_FROST_PX = 0x79ba1da992288ab11199f7085a8ee6df8856734a8a72b8f440f947092d6cc1a9;
+
+    uint256 internal constant END_TO_END_FROST_PY = 0xe8e7d3e5b1af5d0a47e818db44acca4989ac024f59df92411ce5674fd13475be;
+
+    bytes32 internal constant END_TO_END_FROST_DIGEST =
+        0x96857b27fff3f86c96c2ed82f145589383cdb14982d26ad9aa2149bc6bfec43b;
+
     bytes32 internal constant FROST_VECTOR_MESSAGE = 0x6c7a19f6aae17deaccd4e8a59f494f25f605b90b6c11384096118485b692e15b;
 
     bytes32 internal constant GROUP_KEY_ID = keccak256("PBTA test group configuration");
@@ -621,6 +628,20 @@ contract PBTAExecutorTest is Test {
         return new PBTAExecutorFrostHarness(GROUP_KEY_ID, EPOCH, FROST_VECTOR_PX, FROST_VECTOR_PY, targets, selectors);
     }
 
+    function _deployEndToEndFrostExecutor() internal returns (PBTAExecutor) {
+        address[] memory targets = new address[](1);
+        bytes4[] memory selectors = new bytes4[](1);
+
+        targets[0] = TARGET;
+        selectors[0] = SELECTOR;
+
+        return new PBTAExecutor(GROUP_KEY_ID, EPOCH, END_TO_END_FROST_PX, END_TO_END_FROST_PY, targets, selectors);
+    }
+
+    function _endToEndFrostSignature() internal pure returns (bytes memory) {
+        return hex"031dcc9a5bf39b645c68f1a7aaf7e097b30aa04776fc18a446fcba59429bf5a76e55592e4cc7ce13a9e6e653d9f7b91e03b146e382b9e1b7f5e930c0219859e9d3";
+    }
+
     // -----------------------------------------------------
     // Test 25: Verify Rust FROST Signature Through Executor
     // -----------------------------------------------------
@@ -734,6 +755,46 @@ contract PBTAExecutorTest is Test {
 
         executor.validateAuthorizationWithSignature(
             auth, action, workflowInstanceId, stepCount, proof, _rustFrostSignature()
+        );
+    }
+
+    // -----------------------------------------------------
+    // Stage 4: Print End-to-End FROST Signing Fixture
+    // -----------------------------------------------------
+
+    function testValidAuthorizationWithRustFrostSignatureEndToEnd() public {
+        // Predict the address of the first contract deployed
+        // by this test contract.
+        uint256 nonce = vm.getNonce(address(this));
+
+        address predictedAddress = vm.computeCreateAddress(address(this), nonce);
+
+        // Deploy executor with the Rust-generated FROST public key.
+        PBTAExecutor executor = _deployEndToEndFrostExecutor();
+
+        // The executor address must match the one used when
+        // generating the Rust authorization digest.
+        assertEq(address(executor), predictedAddress, "Unexpected executor deployment address");
+
+        // Build the exact authorization fixture.
+        (
+            PBTAExecutor.AuthorizationV1 memory auth,
+            PBTAExecutor.Action memory action,
+            bytes32 workflowInstanceId,
+            uint32 stepCount,
+            bytes32[] memory proof
+        ) = _makeValidRequest(executor);
+
+        // Verify that Solidity reconstructs the exact Rust digest.
+        bytes32 digest = executor.validateAuthorization(auth, action, workflowInstanceId, stepCount, proof);
+
+        assertEq(digest, END_TO_END_FROST_DIGEST, "Authorization digest mismatch");
+
+        assertEq(digest, _expectedDigest(auth), "Canonical digest reconstruction mismatch");
+
+        // Perform complete authorization and FROST signature validation.
+        executor.validateAuthorizationWithSignature(
+            auth, action, workflowInstanceId, stepCount, proof, _endToEndFrostSignature()
         );
     }
 }

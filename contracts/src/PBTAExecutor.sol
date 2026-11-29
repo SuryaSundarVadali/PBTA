@@ -1,17 +1,14 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import {PBTAWorkflow} from "./PBTAWorkflow.sol";
+
 /// @title PBTAExecutor
-/// @notice Initial deployment configuration and execution-state storage
-///         for the Policy-Bound Threshold Authorization protocol.
+/// @notice PBTA deployment configuration, workflow state,
+///         replay protection and authorization validation.
 ///
-/// @dev Stage 1 only:
-///      - Installs a fixed FROST group configuration.
-///      - Installs an immutable action allowlist.
-///      - Defines sequential workflow state.
-///      - Defines authorization and workflow replay-protection storage.
-///
-///      Execution logic will be integrated in subsequent stages.
+/// @dev Stage 2 adds a read-only validation pipeline.
+///      It does not execute external actions or consume authorizations.
 contract PBTAExecutor {
     // -----------------------------------------------------
     // secp256k1 Parameters
@@ -27,25 +24,51 @@ contract PBTAExecutor {
 
     uint16 public constant SUPPORTED_PROTOCOL_VERSION = 1;
 
-    // Keep camelCase to preserve the public getter ABI.
+    // Keep camelCase to preserve the existing public getter ABI.
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
     bytes32 public immutable activeGroupKeyId;
 
-    // Keep camelCase to preserve the public getter ABI.
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
     uint64 public immutable activeEpoch;
 
-    // Keep camelCase to preserve the public getter ABI.
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
     uint256 public immutable groupPublicKeyX;
 
-    // Keep camelCase to preserve the public getter ABI.
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
     uint256 public immutable groupPublicKeyY;
 
-    // Keep camelCase to preserve the public getter ABI.
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
     uint256 public immutable deploymentChainId;
+
+    // -----------------------------------------------------
+    // Authorization Structure
+    // -----------------------------------------------------
+
+    struct AuthorizationV1 {
+        uint16 protocolVersion;
+        uint256 chainId;
+        address executorContract;
+        bytes32 groupKeyId;
+        uint64 epoch;
+        bytes32 workflowRoot;
+        uint32 stepIndex;
+        bytes32 actionHash;
+        bytes32 policyId;
+        bytes32 inputCommitmentRoot;
+        bytes32 sessionId;
+        uint64 expectedStateVersion;
+        uint64 expiry;
+    }
+
+    // -----------------------------------------------------
+    // Action Structure
+    // -----------------------------------------------------
+
+    struct Action {
+        address target;
+        uint256 value;
+        bytes data;
+    }
 
     // -----------------------------------------------------
     // Workflow State
@@ -58,32 +81,20 @@ contract PBTAExecutor {
         bool initialized;
     }
 
-    /// @notice Current state of each committed workflow.
-    ///
-    /// Workflows are initialized lazily when their first
-    /// valid authorization is executed.
     mapping(bytes32 => WorkflowState) public workflowStates;
 
     // -----------------------------------------------------
     // Replay Protection
     // -----------------------------------------------------
 
-    /// @notice Tracks previously executed authorization digests.
     mapping(bytes32 => bool) public executedAuthorization;
 
-    /// @notice Tracks previously executed workflow steps.
-    ///
-    /// Key: (workflowRoot, stepIndex).
     mapping(bytes32 => mapping(uint32 => bool)) public executedWorkflowStep;
 
     // -----------------------------------------------------
     // Action Allowlist
     // -----------------------------------------------------
 
-    /// @notice Approved destination contract and function selector.
-    ///
-    /// An action is allowed only when both the target and
-    /// its function selector are explicitly configured.
     mapping(address => mapping(bytes4 => bool)) public allowedActions;
 
     // -----------------------------------------------------
@@ -91,12 +102,30 @@ contract PBTAExecutor {
     // -----------------------------------------------------
 
     error InvalidGroupKeyId();
-
     error InvalidGroupPublicKey();
-
     error InvalidAllowlist();
-
     error InvalidAllowedTarget();
+    error InvalidAllowedSelector();
+
+    error UnsupportedProtocolVersion(uint16 provided);
+    error WrongChainId(uint256 provided);
+    error WrongExecutorAddress(address provided);
+    error AuthorizationExpired(uint64 expiry);
+    error InactiveGroupKey();
+    error InactiveEpoch(uint64 provided);
+
+    error ActionHashMismatch(bytes32 expected, bytes32 actual);
+    error ActionNotAllowed(address target, bytes4 selector);
+    error MalformedActionData();
+
+    error InvalidWorkflowProof();
+    error WorkflowStepCountMismatch(uint32 expected, uint32 provided);
+    error UnexpectedWorkflowStep(uint32 expected, uint32 provided);
+    error StaleWorkflowState(uint64 expected, uint64 current);
+    error InvalidInitialWorkflowState();
+
+    error AuthorizationAlreadyExecuted(bytes32 digest);
+    error WorkflowStepAlreadyExecuted(bytes32 workflowRoot, uint32 stepIndex);
 
     // -----------------------------------------------------
     // Events
@@ -110,17 +139,6 @@ contract PBTAExecutor {
     // Constructor
     // -----------------------------------------------------
 
-    /// @notice Deploy the PBTA executor with its initial configuration.
-    ///
-    /// @param groupKeyId_ Identifier of the approved FROST group.
-    /// @param epoch_ Initial signing configuration epoch.
-    /// @param publicKeyX_ Group public key X coordinate.
-    /// @param publicKeyY_ Group public key Y coordinate.
-    /// @param allowedTargets_ Approved destination contracts.
-    /// @param allowedSelectors_ Corresponding approved function selectors.
-    ///
-    /// @dev Target and selector arrays must have equal, nonzero lengths.
-    ///      Configuration is fixed after deployment in this initial version.
     constructor(
         bytes32 groupKeyId_,
         uint64 epoch_,
@@ -129,22 +147,18 @@ contract PBTAExecutor {
         address[] memory allowedTargets_,
         bytes4[] memory allowedSelectors_
     ) {
-        // 1. Validate the group configuration identifier.
         if (groupKeyId_ == bytes32(0)) {
             revert InvalidGroupKeyId();
         }
 
-        // 2. Validate the FROST group public key.
         if (!_isValidGroupPublicKey(publicKeyX_, publicKeyY_)) {
             revert InvalidGroupPublicKey();
         }
 
-        // 3. Validate the action allowlist configuration.
         if (allowedTargets_.length == 0 || allowedTargets_.length != allowedSelectors_.length) {
             revert InvalidAllowlist();
         }
 
-        // 4. Install the fixed signing configuration.
         activeGroupKeyId = groupKeyId_;
         activeEpoch = epoch_;
 
@@ -153,13 +167,16 @@ contract PBTAExecutor {
 
         deploymentChainId = block.chainid;
 
-        // 5. Install approved target-selector pairs.
         for (uint256 i = 0; i < allowedTargets_.length; ++i) {
             address target = allowedTargets_[i];
             bytes4 selector = allowedSelectors_[i];
 
             if (target == address(0)) {
                 revert InvalidAllowedTarget();
+            }
+
+            if (selector == bytes4(0)) {
+                revert InvalidAllowedSelector();
             }
 
             allowedActions[target][selector] = true;
@@ -171,13 +188,172 @@ contract PBTAExecutor {
     }
 
     // -----------------------------------------------------
+    // Stage 2: Public Read-Only Validation Interface
+    // -----------------------------------------------------
+
+    /// @notice Validate an authorization without executing its action.
+    ///
+    /// @return authorizationDigest The canonical PBTA-v1 digest.
+    ///
+    /// @dev This function does not consume an authorization,
+    ///      initialize workflow state or modify any storage.
+    function validateAuthorization(
+        AuthorizationV1 calldata auth,
+        Action calldata action,
+        bytes32 workflowInstanceId,
+        uint32 stepCount,
+        bytes32[] calldata workflowProof
+    ) external view returns (bytes32 authorizationDigest) {
+        return _validateAuthorization(auth, action, workflowInstanceId, stepCount, workflowProof);
+    }
+
+    // -----------------------------------------------------
+    // Authorization Validation Pipeline
+    // -----------------------------------------------------
+
+    function _validateAuthorization(
+        AuthorizationV1 calldata auth,
+        Action calldata action,
+        bytes32 workflowInstanceId,
+        uint32 stepCount,
+        bytes32[] calldata workflowProof
+    ) internal view returns (bytes32 authorizationDigest) {
+        // 1. Validate the protocol version.
+        if (auth.protocolVersion != SUPPORTED_PROTOCOL_VERSION) {
+            revert UnsupportedProtocolVersion(auth.protocolVersion);
+        }
+
+        // 2. Validate the deployment chain.
+        if (auth.chainId != deploymentChainId || block.chainid != deploymentChainId) {
+            revert WrongChainId(auth.chainId);
+        }
+
+        // 3. Validate the executor contract address.
+        if (auth.executorContract != address(this)) {
+            revert WrongExecutorAddress(auth.executorContract);
+        }
+
+        // 4. Validate authorization expiry.
+        if (block.timestamp > auth.expiry) {
+            revert AuthorizationExpired(auth.expiry);
+        }
+
+        // 5. Validate the active FROST group configuration.
+        if (auth.groupKeyId != activeGroupKeyId) {
+            revert InactiveGroupKey();
+        }
+
+        if (auth.epoch != activeEpoch) {
+            revert InactiveEpoch(auth.epoch);
+        }
+
+        // 6. Reconstruct the submitted action hash.
+        bytes32 calculatedActionHash = keccak256(abi.encode(action.target, action.value, keccak256(action.data)));
+
+        if (calculatedActionHash != auth.actionHash) {
+            revert ActionHashMismatch(auth.actionHash, calculatedActionHash);
+        }
+
+        // 7. Validate action selector and target allowlist.
+        bytes4 selector = _extractSelector(action.data);
+
+        if (!allowedActions[action.target][selector]) {
+            revert ActionNotAllowed(action.target, selector);
+        }
+
+        // 8. Verify workflow membership.
+        if (!PBTAWorkflow.verifyMembership(
+                workflowInstanceId, stepCount, auth.stepIndex, calculatedActionHash, workflowProof, auth.workflowRoot
+            )) {
+            revert InvalidWorkflowProof();
+        }
+
+        // 9. Validate sequential workflow state.
+        WorkflowState storage state = workflowStates[auth.workflowRoot];
+
+        if (!state.initialized) {
+            // A new workflow must begin at step zero and state version zero.
+            if (auth.stepIndex != 0 || auth.expectedStateVersion != 0) {
+                revert InvalidInitialWorkflowState();
+            }
+        } else {
+            if (state.stepCount != stepCount) {
+                revert WorkflowStepCountMismatch(state.stepCount, stepCount);
+            }
+
+            if (auth.stepIndex != state.nextStepIndex) {
+                revert UnexpectedWorkflowStep(state.nextStepIndex, auth.stepIndex);
+            }
+
+            if (auth.expectedStateVersion != state.stateVersion) {
+                revert StaleWorkflowState(auth.expectedStateVersion, state.stateVersion);
+            }
+        }
+
+        // 10. Reconstruct the canonical AuthorizationV1 digest.
+        authorizationDigest = _authorizationDigest(auth);
+
+        // 11. Check authorization-level replay protection.
+        if (executedAuthorization[authorizationDigest]) {
+            revert AuthorizationAlreadyExecuted(authorizationDigest);
+        }
+
+        // 12. Check workflow-level replay protection.
+        if (executedWorkflowStep[auth.workflowRoot][auth.stepIndex]) {
+            revert WorkflowStepAlreadyExecuted(auth.workflowRoot, auth.stepIndex);
+        }
+    }
+
+    // -----------------------------------------------------
+    // Authorization Digest
+    // -----------------------------------------------------
+
+    /// @dev Reproduces the exact PBTA-v1 authorization preimage:
+    ///
+    ///     ASCII("PBTA-v1") || abi.encode(13 authorization fields)
+    ///
+    /// The resulting digest uses Ethereum Keccak-256.
+    function _authorizationDigest(AuthorizationV1 calldata auth) internal pure returns (bytes32) {
+        bytes memory authorizationBody = abi.encode(
+            auth.protocolVersion,
+            auth.chainId,
+            auth.executorContract,
+            auth.groupKeyId,
+            auth.epoch,
+            auth.workflowRoot,
+            auth.stepIndex,
+            auth.actionHash,
+            auth.policyId,
+            auth.inputCommitmentRoot,
+            auth.sessionId,
+            auth.expectedStateVersion,
+            auth.expiry
+        );
+
+        bytes memory authorizationPreimage = bytes.concat(bytes("PBTA-v1"), authorizationBody);
+
+        return keccak256(authorizationPreimage);
+    }
+
+    // -----------------------------------------------------
+    // Action Selector Extraction
+    // -----------------------------------------------------
+
+    /// @dev Extract the first four bytes of calldata.
+    function _extractSelector(bytes calldata data) private pure returns (bytes4 selector) {
+        if (data.length < 4) {
+            revert MalformedActionData();
+        }
+
+        assembly ("memory-safe") {
+            selector := calldataload(data.offset)
+        }
+    }
+
+    // -----------------------------------------------------
     // Group Public Key Validation
     // -----------------------------------------------------
 
-    /// @dev Validate the secp256k1 public key.
-    ///
-    /// The X coordinate must satisfy the additional restriction
-    /// imposed by the current ecrecover-based verifier.
     function _isValidGroupPublicKey(uint256 x, uint256 y) internal pure returns (bool) {
         if (x == 0 || x >= GROUP_ORDER) {
             return false;

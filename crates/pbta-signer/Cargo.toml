@@ -9,3 +9,12 @@ alloy-primitives = "=1.7.3"
 pbta-types = { path = "../pbta-types" }
 frost-secp256k1 = "=3.0.0"
 rand = "=0.8.5"
+
+# Authenticated encryption for persisted FROST nonce material.
+chacha20poly1305 = "=0.10.1"
+
+# SQLite durable nonce-state storage.
+rusqlite = { version = "=0.37.0", features = ["bundled"] }
+
+# Zeroize temporary plaintext nonce buffers and encryption keys.
+zeroize = "=1.8.1"

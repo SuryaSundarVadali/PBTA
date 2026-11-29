@@ -1,20 +1,14 @@
 #![forbid(unsafe_code)]
 
-//! Signer-side authorization enforcement for PBTA.
-//!
-//! A local authorization gate must approve the exact authorization binding
-//! before a signer generates nonce commitments and again before it releases
-//! its FROST signature share.
+//! Persistent signer-side authorization and FROST nonce enforcement.
 
 use alloy_primitives::B256;
 use frost_secp256k1 as frost;
 use pbta_types::{authorization_digest, AuthorizationV1};
 
-/// The authorization context that an individual signer must approve.
-///
-/// The digest binds all 13 fields of AuthorizationV1.
-/// The other fields are exposed separately so that a local MPC gate can
-/// explicitly compare its evaluated context with the signing request.
+use crate::nonce_store::{NonceStore, NonceStoreError};
+
+/// Authorization context evaluated independently by each signer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthorizationBinding {
     digest: B256,
@@ -24,7 +18,6 @@ pub struct AuthorizationBinding {
 }
 
 impl AuthorizationBinding {
-    /// Constructs the binding from the canonical PBTA authorization.
     pub fn from_authorization(auth: &AuthorizationV1) -> Self {
         Self {
             digest: authorization_digest(auth),
@@ -51,53 +44,44 @@ impl AuthorizationBinding {
     }
 }
 
-/// Fail-closed outcomes from the signer's local authorization gate.
+/// Fail-closed outcomes from a signer's local authorization gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthorizationGateError {
-    /// The local authorization decision rejected this request.
     Denied,
-
-    /// MPC integrity, MAC, or other local verification failed.
     IntegrityCheckFailed,
-
-    /// The local authorization result could not be obtained.
     Unavailable,
 }
 
 /// Interface to the authorization decision made locally by each signer.
 ///
-/// An implementation must verify that its locally evaluated authorization
-/// matches every field in the supplied binding. In particular, it must not
-/// treat a matching digest as proof that private MPC inputs were evaluated
-/// correctly.
+/// Production implementations must connect this interface to the
+/// signer's actual MPC evaluation and integrity/MAC checks.
 pub trait LocalAuthorizationGate {
     fn verify_approval(&self, binding: &AuthorizationBinding)
         -> Result<(), AuthorizationGateError>;
 }
 
-/// Holds a signer's round-one state.
+/// Persistent signing-session handle.
 ///
-/// The nonce and participant commitment are intentionally private.
-/// This type is not Clone, and the round-two operation consumes it, reducing
-/// opportunities for accidental nonce reuse within one process.
-pub struct AuthorizedSigningSession {
+/// Contains only public metadata and commitments. It never contains
+/// the signer's secret FROST nonce.
+pub struct PersistentAuthorizedSigningSession {
     binding: AuthorizationBinding,
     participant_identifier: frost::Identifier,
-    nonces: frost::round1::SigningNonces,
     commitments: frost::round1::SigningCommitments,
 }
 
-impl AuthorizedSigningSession {
-    /// Returns the round-one commitments that may be sent to the coordinator.
+impl PersistentAuthorizedSigningSession {
     pub fn commitments(&self) -> &frost::round1::SigningCommitments {
         &self.commitments
     }
 }
 
-/// Errors returned by the PBTA signer wrapper.
+/// Errors from the persistent PBTA signer.
 #[derive(Debug)]
 pub enum SignerError {
     Gate(AuthorizationGateError),
+    NonceStore(NonceStoreError),
     AuthorizationChangedBetweenRounds,
     ParticipantChangedBetweenRounds,
     SigningPackageMessageMismatch,
@@ -105,17 +89,17 @@ pub enum SignerError {
     Frost(frost::Error),
 }
 
-/// Performs the local authorization check and generates FROST round-one
-/// nonce commitments.
+/// Checks local authorization, generates fresh FROST nonces, and durably
+/// persists them before making the round-one commitment available.
 ///
-/// The gate is called before nonce generation. A rejected authorization
-/// therefore cannot obtain a commitment through this API.
-pub fn begin_authorized_signing<R, G>(
+/// If persistence fails, the commitment is not returned.
+pub fn begin_persistent_authorized_signing<R, G>(
     authorization: &AuthorizationV1,
     gate: &G,
     key_package: &frost::keys::KeyPackage,
+    store: &mut NonceStore,
     rng: &mut R,
-) -> Result<AuthorizedSigningSession, SignerError>
+) -> Result<PersistentAuthorizedSigningSession, SignerError>
 where
     R: rand::CryptoRng + rand::RngCore,
     G: LocalAuthorizationGate + ?Sized,
@@ -124,33 +108,71 @@ where
 
     gate.verify_approval(&binding).map_err(SignerError::Gate)?;
 
-    let (nonces, commitments) = frost::round1::commit(key_package.signing_share(), rng);
+    let (nonces, _) = frost::round1::commit(key_package.signing_share(), rng);
 
-    Ok(AuthorizedSigningSession {
+    let commitments = store
+        .store_pending(
+            binding.session_id(),
+            binding.digest(),
+            key_package.identifier(),
+            &nonces,
+        )
+        .map_err(SignerError::NonceStore)?;
+
+    // Drop and zeroize the in-memory nonce after durable persistence.
+    drop(nonces);
+
+    Ok(PersistentAuthorizedSigningSession {
         binding,
-        participant_identifier: key_package.identifier().clone(),
-        nonces,
+        participant_identifier: *key_package.identifier(),
         commitments,
     })
 }
 
-/// Revalidates the authorization and produces a FROST signature share.
+/// Restores a pending signing session after a process restart.
 ///
-/// The signer checks:
-/// 1. The authorization is unchanged since round one.
-/// 2. The local authorization gate still approves the binding.
-/// 3. The coordinator's signing package contains the approved digest.
-/// 4. The signing package contains this participant's exact round-one
-///    commitment.
-///
-/// The session is consumed, so the same in-memory nonce state cannot
-/// accidentally be passed to this function twice.
-pub fn complete_authorized_signing<G>(
+/// Only public commitments are recovered. Secret nonce material stays
+/// encrypted until the durable consumption operation.
+pub fn resume_persistent_authorized_signing<G>(
     authorization: &AuthorizationV1,
     gate: &G,
-    session: AuthorizedSigningSession,
+    key_package: &frost::keys::KeyPackage,
+    store: &NonceStore,
+) -> Result<PersistentAuthorizedSigningSession, SignerError>
+where
+    G: LocalAuthorizationGate + ?Sized,
+{
+    let binding = AuthorizationBinding::from_authorization(authorization);
+
+    gate.verify_approval(&binding).map_err(SignerError::Gate)?;
+
+    let commitments = store
+        .pending_commitments(
+            binding.session_id(),
+            binding.digest(),
+            key_package.identifier(),
+        )
+        .map_err(SignerError::NonceStore)?;
+
+    Ok(PersistentAuthorizedSigningSession {
+        binding,
+        participant_identifier: *key_package.identifier(),
+        commitments,
+    })
+}
+
+/// Rechecks authorization and the coordinator's package, then permanently
+/// consumes the stored nonce before producing a FROST signature share.
+///
+/// If the process crashes or signing fails after consumption, the nonce
+/// remains burned and must never be reused.
+pub fn complete_persistent_authorized_signing<G>(
+    authorization: &AuthorizationV1,
+    gate: &G,
+    session: PersistentAuthorizedSigningSession,
     signing_package: &frost::SigningPackage,
     key_package: &frost::keys::KeyPackage,
+    store: &mut NonceStore,
 ) -> Result<frost::round2::SignatureShare, SignerError>
 where
     G: LocalAuthorizationGate + ?Sized,
@@ -165,22 +187,36 @@ where
         return Err(SignerError::ParticipantChangedBetweenRounds);
     }
 
-    // Recheck local authorization immediately before releasing a share.
+    // Revalidate local authorization before consuming the nonce.
     gate.verify_approval(&expected_binding)
         .map_err(SignerError::Gate)?;
 
-    // A coordinator cannot substitute another message in the SigningPackage.
-    if signing_package.message().as_slice() != expected_binding.digest.as_slice() {
+    // The coordinator cannot substitute another message.
+    if signing_package.message().as_slice() != expected_binding.digest().as_slice() {
         return Err(SignerError::SigningPackageMessageMismatch);
     }
 
-    // Ensure the coordinator selected the exact commitment generated by
-    // this signer for this authorization session.
+    // The coordinator must include this signer's original commitment.
     if signing_package.signing_commitment(&session.participant_identifier)
         != Some(session.commitments)
     {
         return Err(SignerError::SigningPackageCommitmentMismatch);
     }
 
-    frost::round2::sign(signing_package, &session.nonces, key_package).map_err(SignerError::Frost)
+    // This commits PENDING -> CONSUMED before returning secret nonces.
+    let nonces = store
+        .consume_pending(
+            expected_binding.session_id(),
+            expected_binding.digest(),
+            &session.participant_identifier,
+        )
+        .map_err(SignerError::NonceStore)?;
+
+    // Defense in depth against corrupted or substituted stored material.
+    if nonces.commitments() != &session.commitments {
+        return Err(SignerError::NonceStore(NonceStoreError::InvalidRecord));
+    }
+
+    // SigningNonces is zeroized when dropped by the FROST implementation.
+    frost::round2::sign(signing_package, &nonces, key_package).map_err(SignerError::Frost)
 }

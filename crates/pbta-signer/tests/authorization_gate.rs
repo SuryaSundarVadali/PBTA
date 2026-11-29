@@ -1,13 +1,20 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use alloy_primitives::{Address, B256, U256};
 use frost_secp256k1 as frost;
 use pbta_signer::{
-    begin_authorized_signing, complete_authorized_signing, AuthorizationBinding,
-    AuthorizationGateError, AuthorizedSigningSession, LocalAuthorizationGate, SignerError,
+    begin_persistent_authorized_signing, complete_persistent_authorized_signing,
+    resume_persistent_authorized_signing, AuthorizationBinding, AuthorizationGateError,
+    LocalAuthorizationGate, NonceStore, NonceStoreError, PersistentAuthorizedSigningSession,
+    SignerError,
 };
 use pbta_types::AuthorizationV1;
+use zeroize::Zeroizing;
+
+static NEXT_DATABASE_ID: AtomicU64 = AtomicU64::new(1);
 
 fn sample_authorization() -> AuthorizationV1 {
     AuthorizationV1 {
@@ -63,12 +70,12 @@ impl LocalAuthorizationGate for RejectGate {
     }
 }
 
-/// Allows both round-one authorization checks, then rejects round two.
-struct ApproveTwiceThenRejectGate {
+/// Approves round one, then rejects the round-two recheck.
+struct ApproveOnceGate {
     calls: Cell<usize>,
 }
 
-impl ApproveTwiceThenRejectGate {
+impl ApproveOnceGate {
     fn new() -> Self {
         Self {
             calls: Cell::new(0),
@@ -76,7 +83,7 @@ impl ApproveTwiceThenRejectGate {
     }
 }
 
-impl LocalAuthorizationGate for ApproveTwiceThenRejectGate {
+impl LocalAuthorizationGate for ApproveOnceGate {
     fn verify_approval(
         &self,
         _binding: &AuthorizationBinding,
@@ -84,7 +91,7 @@ impl LocalAuthorizationGate for ApproveTwiceThenRejectGate {
         let calls = self.calls.get();
         self.calls.set(calls + 1);
 
-        if calls < 2 {
+        if calls == 0 {
             Ok(())
         } else {
             Err(AuthorizationGateError::Denied)
@@ -92,84 +99,243 @@ impl LocalAuthorizationGate for ApproveTwiceThenRejectGate {
     }
 }
 
-type KeyPackages = BTreeMap<frost::Identifier, frost::keys::KeyPackage>;
+fn test_encryption_key() -> Zeroizing<[u8; 32]> {
+    Zeroizing::new([0xA5; 32])
+}
 
-type SigningSessions = BTreeMap<frost::Identifier, AuthorizedSigningSession>;
+fn temporary_database_path() -> PathBuf {
+    let id = NEXT_DATABASE_ID.fetch_add(1, Ordering::Relaxed);
 
-type SigningFixture = (
-    KeyPackages,
+    std::env::temp_dir().join(format!(
+        "pbta-persistent-signer-{}-{id}.sqlite3",
+        std::process::id(),
+    ))
+}
+
+fn cleanup_database(path: &Path) {
+    let _ = std::fs::remove_file(path);
+
+    let wal = PathBuf::from(format!("{}-wal", path.display()));
+    let shm = PathBuf::from(format!("{}-shm", path.display()));
+
+    let _ = std::fs::remove_file(wal);
+    let _ = std::fs::remove_file(shm);
+}
+
+fn generate_two_of_two_key_packages() -> (
+    BTreeMap<frost::Identifier, frost::keys::KeyPackage>,
     frost::keys::PublicKeyPackage,
-    SigningSessions,
-    frost::SigningPackage,
-);
-
-/// Creates a real 2-of-2 FROST signing session.
-///
-/// Both participants must generate commitments before the
-/// signing package can be constructed.
-fn prepare_signing<G: LocalAuthorizationGate>(auth: &AuthorizationV1, gate: &G) -> SigningFixture {
-    let mut rng = rand::rngs::OsRng;
+) {
+    let rng = rand::rngs::OsRng;
 
     let (secret_shares, public_key_package) =
-        frost::keys::generate_with_dealer(2, 2, frost::keys::IdentifierList::Default, &mut rng)
+        frost::keys::generate_with_dealer(2, 2, frost::keys::IdentifierList::Default, rng)
             .expect("FROST key generation failed");
 
-    let mut key_packages = KeyPackages::new();
+    let mut key_packages = BTreeMap::new();
 
     for (identifier, secret_share) in secret_shares {
-        let key_package =
+        let package =
             frost::keys::KeyPackage::try_from(secret_share).expect("Key package conversion failed");
 
-        key_packages.insert(identifier, key_package);
+        key_packages.insert(identifier, package);
     }
 
     assert_eq!(key_packages.len(), 2);
 
-    let mut sessions = SigningSessions::new();
+    (key_packages, public_key_package)
+}
+
+/// Prepares one participant's persistent session.
+///
+/// The one-entry signing package is used only in tests that reject a request
+/// before FROST round two. The successful end-to-end test uses both signers.
+fn prepare_one_pending_session<G: LocalAuthorizationGate>(
+    authorization: &AuthorizationV1,
+    gate: &G,
+    path: &Path,
+) -> (
+    frost::Identifier,
+    frost::keys::KeyPackage,
+    NonceStore,
+    PersistentAuthorizedSigningSession,
+    frost::SigningPackage,
+) {
+    let (key_packages, _) = generate_two_of_two_key_packages();
+
+    let (identifier, key_package) = key_packages
+        .into_iter()
+        .next()
+        .expect("Missing FROST participant");
+
+    let mut store =
+        NonceStore::open(path, test_encryption_key()).expect("Nonce database creation failed");
+
+    let mut rng = rand::rngs::OsRng;
+
+    let session = begin_persistent_authorized_signing(
+        authorization,
+        gate,
+        &key_package,
+        &mut store,
+        &mut rng,
+    )
+    .expect("Persistent round one failed");
+
     let mut commitments = BTreeMap::new();
 
-    // Each participant independently passes the local gate
-    // before generating their round-one commitment.
+    commitments.insert(identifier, *session.commitments());
+
+    let digest = AuthorizationBinding::from_authorization(authorization).digest();
+
+    let signing_package = frost::SigningPackage::new(commitments, digest.as_slice());
+
+    (identifier, key_package, store, session, signing_package)
+}
+
+fn assert_authorization_mutation_rejected<F>(mutate: F)
+where
+    F: FnOnce(&mut AuthorizationV1),
+{
+    let authorization = sample_authorization();
+    let gate = ExactApprovalGate::new(&authorization);
+    let path = temporary_database_path();
+
+    let (identifier, key_package, mut store, session, signing_package) =
+        prepare_one_pending_session(&authorization, &gate, &path);
+
+    let expected_commitment = signing_package
+        .signing_commitment(&identifier)
+        .expect("Original participant commitment missing");
+
+    let mut modified_authorization = authorization.clone();
+    mutate(&mut modified_authorization);
+
+    let result = complete_persistent_authorized_signing(
+        &modified_authorization,
+        &gate,
+        session,
+        &signing_package,
+        &key_package,
+        &mut store,
+    );
+
+    assert!(matches!(
+        result,
+        Err(SignerError::AuthorizationChangedBetweenRounds)
+    ));
+
+    // The failed authorization check must not consume the nonce.
+    let resumed = resume_persistent_authorized_signing(&authorization, &gate, &key_package, &store)
+        .expect("Original pending nonce should remain recoverable");
+
+    assert_eq!(resumed.commitments(), &expected_commitment);
+
+    drop(store);
+    cleanup_database(&path);
+}
+
+#[test]
+fn persistent_two_of_two_signing_survives_both_signers_restarting() {
+    let authorization = sample_authorization();
+    let gate = ExactApprovalGate::new(&authorization);
+
+    let (key_packages, public_key_package) = generate_two_of_two_key_packages();
+
+    let digest = AuthorizationBinding::from_authorization(&authorization).digest();
+
+    let mut paths = BTreeMap::new();
+    let mut initial_stores = BTreeMap::new();
+    let mut initial_sessions = BTreeMap::new();
+    let mut commitments = BTreeMap::new();
+
+    // Round one: each participant writes its nonce to its own database.
     for (identifier, key_package) in &key_packages {
-        let session = begin_authorized_signing(auth, gate, key_package, &mut rng)
-            .expect("Authorized round one failed");
+        let path = temporary_database_path();
 
-        commitments.insert(identifier.clone(), session.commitments().clone());
+        let mut store = NonceStore::open(&path, test_encryption_key())
+            .expect("Participant nonce database creation failed");
 
-        sessions.insert(identifier.clone(), session);
+        let mut rng = rand::rngs::OsRng;
+
+        let session = begin_persistent_authorized_signing(
+            &authorization,
+            &gate,
+            key_package,
+            &mut store,
+            &mut rng,
+        )
+        .expect("Persistent round one failed");
+
+        commitments.insert(*identifier, *session.commitments());
+
+        paths.insert(*identifier, path);
+        initial_sessions.insert(*identifier, session);
+        initial_stores.insert(*identifier, store);
     }
 
     assert_eq!(commitments.len(), 2);
 
-    let digest = AuthorizationBinding::from_authorization(auth).digest();
+    // Simulate both signer processes terminating.
+    drop(initial_sessions);
+    drop(initial_stores);
 
+    // The coordinator constructs its signing package from the commitments.
     let signing_package = frost::SigningPackage::new(commitments, digest.as_slice());
 
-    (key_packages, public_key_package, sessions, signing_package)
-}
+    // Simulate both signer processes restarting with the same secure keys.
+    let mut reopened_stores = BTreeMap::new();
+    let mut recovered_sessions = BTreeMap::new();
 
-#[test]
-fn authorized_signers_complete_frost_signature() {
-    let auth = sample_authorization();
-    let gate = ExactApprovalGate::new(&auth);
+    for (identifier, key_package) in &key_packages {
+        let path = paths
+            .get(identifier)
+            .expect("Participant database path missing");
 
-    let (key_packages, public_key_package, sessions, signing_package) =
-        prepare_signing(&auth, &gate);
+        let store = NonceStore::open(path, test_encryption_key())
+            .expect("Participant database reopen failed");
 
+        let session =
+            resume_persistent_authorized_signing(&authorization, &gate, key_package, &store)
+                .expect("Persistent session recovery failed");
+
+        recovered_sessions.insert(*identifier, session);
+        reopened_stores.insert(*identifier, store);
+    }
+
+    // Round two: every signer consumes its own nonce exactly once.
     let mut signature_shares = BTreeMap::new();
 
-    // Both participants must independently pass the second gate
-    // before releasing their respective signature shares.
-    for (identifier, session) in sessions {
+    for (identifier, session) in recovered_sessions {
         let key_package = key_packages
             .get(&identifier)
-            .expect("Key package not found");
+            .expect("Participant key package missing");
 
-        let signature_share =
-            complete_authorized_signing(&auth, &gate, session, &signing_package, key_package)
-                .expect("Authorized round two failed");
+        let store = reopened_stores
+            .get_mut(&identifier)
+            .expect("Participant nonce store missing");
+
+        let signature_share = complete_persistent_authorized_signing(
+            &authorization,
+            &gate,
+            session,
+            &signing_package,
+            key_package,
+            store,
+        )
+        .expect("Persistent FROST round two failed");
 
         signature_shares.insert(identifier, signature_share);
+
+        // Even after the process restarted, the consumed record cannot
+        // be resumed or used a second time.
+        let repeated_resume =
+            resume_persistent_authorized_signing(&authorization, &gate, key_package, store);
+
+        assert!(matches!(
+            repeated_resume,
+            Err(SignerError::NonceStore(NonceStoreError::AlreadyConsumed))
+        ));
     }
 
     assert_eq!(signature_shares.len(), 2);
@@ -177,276 +343,260 @@ fn authorized_signers_complete_frost_signature() {
     let signature = frost::aggregate(&signing_package, &signature_shares, &public_key_package)
         .expect("FROST aggregation failed");
 
-    let digest = AuthorizationBinding::from_authorization(&auth).digest();
-
     public_key_package
         .verifying_key()
         .verify(digest.as_slice(), &signature)
-        .expect("Aggregated FROST signature verification failed");
+        .expect("Final persistent FROST signature is invalid");
+
+    drop(reopened_stores);
+
+    for path in paths.values() {
+        cleanup_database(path);
+    }
 }
 
 #[test]
-fn rejected_authorization_cannot_generate_nonce_commitment() {
-    let auth = sample_authorization();
+fn rejected_authorization_does_not_persist_a_nonce() {
+    let authorization = sample_authorization();
     let gate = RejectGate;
+    let path = temporary_database_path();
+
+    let (key_packages, _) = generate_two_of_two_key_packages();
+
+    let (_, key_package) = key_packages
+        .into_iter()
+        .next()
+        .expect("Missing FROST participant");
+
+    let mut store =
+        NonceStore::open(&path, test_encryption_key()).expect("Nonce database creation failed");
 
     let mut rng = rand::rngs::OsRng;
 
-    let (secret_shares, _) =
-        frost::keys::generate_with_dealer(2, 2, frost::keys::IdentifierList::Default, &mut rng)
-            .expect("FROST key generation failed");
-
-    let (_, secret_share) = secret_shares
-        .into_iter()
-        .next()
-        .expect("Missing FROST secret share");
-
-    let key_package =
-        frost::keys::KeyPackage::try_from(secret_share).expect("Key package conversion failed");
-
-    let result = begin_authorized_signing(&auth, &gate, &key_package, &mut rng);
-
-    assert!(matches!(
-        result,
-        Err(SignerError::Gate(AuthorizationGateError::Denied))
-    ));
-}
-
-#[test]
-fn authorization_gate_is_rechecked_before_signature_share() {
-    let auth = sample_authorization();
-    let gate = ApproveTwiceThenRejectGate::new();
-
-    // Both participants pass their round-one checks.
-    let (key_packages, _public_key_package, sessions, signing_package) =
-        prepare_signing(&auth, &gate);
-
-    assert_eq!(gate.calls.get(), 2);
-
-    // Attempt round two for one participant.
-    let (identifier, session) = sessions
-        .into_iter()
-        .next()
-        .expect("Missing signing session");
-
-    let key_package = key_packages
-        .get(&identifier)
-        .expect("Key package not found");
-
-    let result = complete_authorized_signing(&auth, &gate, session, &signing_package, key_package);
-
-    assert!(matches!(
-        result,
-        Err(SignerError::Gate(AuthorizationGateError::Denied))
-    ));
-
-    // Third gate invocation was rejected.
-    assert_eq!(gate.calls.get(), 3);
-}
-
-#[test]
-fn modified_authorization_is_rejected_between_rounds() {
-    let auth = sample_authorization();
-    let gate = ExactApprovalGate::new(&auth);
-
-    let (key_packages, _public_key_package, sessions, signing_package) =
-        prepare_signing(&auth, &gate);
-
-    let (identifier, session) = sessions
-        .into_iter()
-        .next()
-        .expect("Missing signing session");
-
-    let key_package = key_packages
-        .get(&identifier)
-        .expect("Key package not found");
-
-    let mut modified_auth = auth.clone();
-    modified_auth.policy_id = B256::from([0x99; 32]);
-
-    let result = complete_authorized_signing(
-        &modified_auth,
+    let result = begin_persistent_authorized_signing(
+        &authorization,
         &gate,
-        session,
-        &signing_package,
-        key_package,
+        &key_package,
+        &mut store,
+        &mut rng,
     );
 
     assert!(matches!(
         result,
-        Err(SignerError::AuthorizationChangedBetweenRounds)
+        Err(SignerError::Gate(AuthorizationGateError::Denied))
     ));
+
+    // A valid gate cannot recover a session that was never persisted.
+    let valid_gate = ExactApprovalGate::new(&authorization);
+
+    let resume_result =
+        resume_persistent_authorized_signing(&authorization, &valid_gate, &key_package, &store);
+
+    assert!(matches!(
+        resume_result,
+        Err(SignerError::NonceStore(NonceStoreError::NotFound))
+    ));
+
+    drop(store);
+    cleanup_database(&path);
 }
 
 #[test]
-fn signing_package_with_different_digest_is_rejected() {
-    let auth = sample_authorization();
-    let gate = ExactApprovalGate::new(&auth);
+fn local_gate_is_rechecked_before_nonce_consumption() {
+    let authorization = sample_authorization();
+    let gate = ApproveOnceGate::new();
+    let path = temporary_database_path();
 
-    let (key_packages, _public_key_package, sessions, _signing_package) =
-        prepare_signing(&auth, &gate);
+    let (identifier, key_package, mut store, session, signing_package) =
+        prepare_one_pending_session(&authorization, &gate, &path);
 
-    // Preserve both participants' original commitments but replace
-    // the message supplied by the coordinator.
-    let modified_commitments: BTreeMap<_, _> = sessions
-        .iter()
-        .map(|(identifier, session)| (identifier.clone(), session.commitments().clone()))
-        .collect();
+    let result = complete_persistent_authorized_signing(
+        &authorization,
+        &gate,
+        session,
+        &signing_package,
+        &key_package,
+        &mut store,
+    );
 
-    let (identifier, session) = sessions
-        .into_iter()
-        .next()
-        .expect("Missing signing session");
+    assert!(matches!(
+        result,
+        Err(SignerError::Gate(AuthorizationGateError::Denied))
+    ));
 
-    let key_package = key_packages
-        .get(&identifier)
-        .expect("Key package not found");
+    // The local gate rejected round two before the nonce was consumed.
+    let valid_gate = ExactApprovalGate::new(&authorization);
+
+    let resumed =
+        resume_persistent_authorized_signing(&authorization, &valid_gate, &key_package, &store)
+            .expect("Pending nonce should remain recoverable");
+
+    assert_eq!(
+        resumed.commitments(),
+        &signing_package
+            .signing_commitment(&identifier)
+            .expect("Commitment missing")
+    );
+
+    drop(store);
+    cleanup_database(&path);
+}
+
+#[test]
+fn modified_policy_id_is_rejected_without_consuming_nonce() {
+    assert_authorization_mutation_rejected(|auth| {
+        auth.policy_id = B256::from([0x91; 32]);
+    });
+}
+
+#[test]
+fn modified_input_commitment_root_is_rejected_without_consuming_nonce() {
+    assert_authorization_mutation_rejected(|auth| {
+        auth.input_commitment_root = B256::from([0x92; 32]);
+    });
+}
+
+#[test]
+fn modified_session_id_is_rejected_without_consuming_nonce() {
+    assert_authorization_mutation_rejected(|auth| {
+        auth.session_id = B256::from([0x93; 32]);
+    });
+}
+
+#[test]
+fn coordinator_message_substitution_is_rejected_without_consuming_nonce() {
+    let authorization = sample_authorization();
+    let gate = ExactApprovalGate::new(&authorization);
+    let path = temporary_database_path();
+
+    let (identifier, key_package, mut store, session, _correct_package) =
+        prepare_one_pending_session(&authorization, &gate, &path);
+
+    let mut commitments = BTreeMap::new();
+
+    commitments.insert(identifier, *session.commitments());
 
     let wrong_message = [0x99_u8; 32];
 
-    let modified_signing_package = frost::SigningPackage::new(modified_commitments, &wrong_message);
+    let modified_package = frost::SigningPackage::new(commitments, &wrong_message);
 
-    let result = complete_authorized_signing(
-        &auth,
+    let result = complete_persistent_authorized_signing(
+        &authorization,
         &gate,
         session,
-        &modified_signing_package,
-        key_package,
+        &modified_package,
+        &key_package,
+        &mut store,
     );
 
     assert!(matches!(
         result,
         Err(SignerError::SigningPackageMessageMismatch)
     ));
-}
 
-#[test]
-fn modified_input_commitment_root_is_rejected_between_rounds() {
-    let auth = sample_authorization();
-    let gate = ExactApprovalGate::new(&auth);
+    let resumed = resume_persistent_authorized_signing(&authorization, &gate, &key_package, &store)
+        .expect("Pending nonce should remain recoverable");
 
-    let (key_packages, _public_key_package, sessions, signing_package) =
-        prepare_signing(&auth, &gate);
-
-    let (identifier, session) = sessions
-        .into_iter()
-        .next()
-        .expect("Missing signing session");
-
-    let key_package = key_packages
-        .get(&identifier)
-        .expect("Key package not found");
-
-    let mut modified_auth = auth.clone();
-    modified_auth.input_commitment_root = B256::from([0x88; 32]);
-
-    let result = complete_authorized_signing(
-        &modified_auth,
-        &gate,
-        session,
-        &signing_package,
-        key_package,
+    assert_eq!(
+        resumed.commitments(),
+        &modified_package
+            .signing_commitment(&identifier)
+            .expect("Commitment missing")
     );
 
-    assert!(matches!(
-        result,
-        Err(SignerError::AuthorizationChangedBetweenRounds)
-    ));
+    drop(store);
+    cleanup_database(&path);
 }
 
 #[test]
-fn modified_session_id_is_rejected_between_rounds() {
-    let auth = sample_authorization();
-    let gate = ExactApprovalGate::new(&auth);
+fn substituted_participant_commitment_is_rejected_without_consuming_nonce() {
+    let authorization = sample_authorization();
+    let gate = ExactApprovalGate::new(&authorization);
+    let (key_packages, _) = generate_two_of_two_key_packages();
 
-    let (key_packages, _public_key_package, sessions, signing_package) =
-        prepare_signing(&auth, &gate);
+    let mut paths = BTreeMap::new();
+    let mut stores = BTreeMap::new();
+    let mut sessions = BTreeMap::new();
 
-    let (identifier, session) = sessions
-        .into_iter()
-        .next()
-        .expect("Missing signing session");
+    for (identifier, key_package) in &key_packages {
+        let path = temporary_database_path();
 
-    let key_package = key_packages
-        .get(&identifier)
-        .expect("Key package not found");
+        let mut store =
+            NonceStore::open(&path, test_encryption_key()).expect("Nonce database creation failed");
 
-    let mut modified_auth = auth.clone();
-    modified_auth.session_id = B256::from([0x99; 32]);
+        let mut rng = rand::rngs::OsRng;
 
-    let result = complete_authorized_signing(
-        &modified_auth,
-        &gate,
-        session,
-        &signing_package,
-        key_package,
-    );
+        let session = begin_persistent_authorized_signing(
+            &authorization,
+            &gate,
+            key_package,
+            &mut store,
+            &mut rng,
+        )
+        .expect("Persistent round one failed");
 
-    assert!(matches!(
-        result,
-        Err(SignerError::AuthorizationChangedBetweenRounds)
-    ));
-}
+        paths.insert(*identifier, path);
+        stores.insert(*identifier, store);
+        sessions.insert(*identifier, session);
+    }
 
-#[test]
-fn signing_package_with_substituted_participant_commitment_is_rejected() {
-    let auth = sample_authorization();
-    let gate = ExactApprovalGate::new(&auth);
+    let identifiers: Vec<_> = sessions.keys().copied().collect();
 
-    let (key_packages, _public_key_package, sessions, _signing_package) =
-        prepare_signing(&auth, &gate);
+    let first = identifiers[0];
+    let second = identifiers[1];
 
-    let first_identifier = sessions
-        .keys()
-        .next()
-        .expect("Missing first participant")
-        .clone();
+    // Preserve both original commitments for the post-rejection checks.
+    let first_commitment = *sessions
+        .get(&first)
+        .expect("First session missing")
+        .commitments();
 
-    let second_identifier = sessions
-        .keys()
-        .nth(1)
-        .expect("Missing second participant")
-        .clone();
+    let second_commitment = *sessions
+        .get(&second)
+        .expect("Second session missing")
+        .commitments();
 
-    // Obtain the second participant's commitment.
-    let second_commitment = sessions
-        .get(&second_identifier)
-        .expect("Second signing session missing")
-        .commitments()
-        .clone();
-
-    // Substitute that commitment under the first participant's identity.
+    // Deliberately substitute participant two's commitment under both IDs.
     let mut substituted_commitments = BTreeMap::new();
 
-    substituted_commitments.insert(first_identifier.clone(), second_commitment.clone());
+    substituted_commitments.insert(first, second_commitment);
+    substituted_commitments.insert(second, second_commitment);
 
-    substituted_commitments.insert(second_identifier, second_commitment);
+    let digest = AuthorizationBinding::from_authorization(&authorization).digest();
 
-    let digest = AuthorizationBinding::from_authorization(&auth).digest();
+    let modified_package = frost::SigningPackage::new(substituted_commitments, digest.as_slice());
 
-    let modified_signing_package =
-        frost::SigningPackage::new(substituted_commitments, digest.as_slice());
+    let first_session = sessions.remove(&first).expect("First session missing");
 
-    let session = sessions
-        .into_iter()
-        .find(|(identifier, _)| identifier == &first_identifier)
-        .expect("First signing session missing")
-        .1;
+    let first_key_package = key_packages.get(&first).expect("First key package missing");
 
-    let key_package = key_packages
-        .get(&first_identifier)
-        .expect("First key package missing");
+    let first_store = stores.get_mut(&first).expect("First nonce store missing");
 
-    let result = complete_authorized_signing(
-        &auth,
+    let result = complete_persistent_authorized_signing(
+        &authorization,
         &gate,
-        session,
-        &modified_signing_package,
-        key_package,
+        first_session,
+        &modified_package,
+        first_key_package,
+        first_store,
     );
 
     assert!(matches!(
         result,
         Err(SignerError::SigningPackageCommitmentMismatch)
     ));
+
+    // The rejected substitution must not consume participant one's nonce.
+    let resumed =
+        resume_persistent_authorized_signing(&authorization, &gate, first_key_package, first_store)
+            .expect("First participant's pending nonce should remain recoverable");
+
+    // Compare against participant one's ORIGINAL commitment.
+    assert_eq!(resumed.commitments(), &first_commitment);
+
+    drop(stores);
+
+    for path in paths.values() {
+        cleanup_database(path);
+    }
 }

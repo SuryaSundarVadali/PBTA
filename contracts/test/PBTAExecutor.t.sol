@@ -5,6 +5,22 @@ import {Test} from "forge-std/Test.sol";
 import {PBTAExecutor} from "../src/PBTAExecutor.sol";
 import {PBTAWorkflow} from "../src/PBTAWorkflow.sol";
 
+/// @dev Test-only wrapper exposing the internal FROST verifier.
+contract PBTAExecutorFrostHarness is PBTAExecutor {
+    constructor(
+        bytes32 groupKeyId_,
+        uint64 epoch_,
+        uint256 publicKeyX_,
+        uint256 publicKeyY_,
+        address[] memory targets_,
+        bytes4[] memory selectors_
+    ) PBTAExecutor(groupKeyId_, epoch_, publicKeyX_, publicKeyY_, targets_, selectors_) {}
+
+    function verifySignatureForTest(bytes32 digest, bytes calldata signature) external view returns (bool) {
+        return _verifyFrostSignature(digest, signature);
+    }
+}
+
 contract PBTAExecutorTest is Test {
     // -----------------------------------------------------
     // secp256k1 Generator
@@ -13,6 +29,12 @@ contract PBTAExecutorTest is Test {
     uint256 internal constant GENERATOR_X = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798;
 
     uint256 internal constant GENERATOR_Y = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8;
+
+    uint256 internal constant FROST_VECTOR_PX = 0x94852e45c11483bfce239a00c31a2a9db8257b782d426f38948f0f94e10a90dc;
+
+    uint256 internal constant FROST_VECTOR_PY = 0xba0ce3919d2be02ae02171959cae1560f42db9375fe5eb24d12da9fdae0dcc4f;
+
+    bytes32 internal constant FROST_VECTOR_MESSAGE = 0x6c7a19f6aae17deaccd4e8a59f494f25f605b90b6c11384096118485b692e15b;
 
     bytes32 internal constant GROUP_KEY_ID = keccak256("PBTA test group configuration");
 
@@ -583,5 +605,135 @@ contract PBTAExecutorTest is Test {
         vm.expectRevert(PBTAExecutor.InvalidInitialWorkflowState.selector);
 
         executor.validateAuthorization(auth, action, workflowInstanceId, stepCount, proof);
+    }
+
+    function _rustFrostSignature() internal pure returns (bytes memory) {
+        return hex"02bb5f791bd1a87f1c1e1b6e99f4354115983975db66218104d5304b20dc1347fce3ec5e877f571fd60989ae5267291112c20c16c40ee4ed56841e6a59a2ff5dd5";
+    }
+
+    function _deployReferenceFrostExecutor() internal returns (PBTAExecutorFrostHarness) {
+        address[] memory targets = new address[](1);
+        bytes4[] memory selectors = new bytes4[](1);
+
+        targets[0] = TARGET;
+        selectors[0] = SELECTOR;
+
+        return new PBTAExecutorFrostHarness(GROUP_KEY_ID, EPOCH, FROST_VECTOR_PX, FROST_VECTOR_PY, targets, selectors);
+    }
+
+    // -----------------------------------------------------
+    // Test 25: Verify Rust FROST Signature Through Executor
+    // -----------------------------------------------------
+
+    function testVerifiesRustFrostSignatureThroughExecutor() public {
+        PBTAExecutorFrostHarness executor = _deployReferenceFrostExecutor();
+
+        bool valid = executor.verifySignatureForTest(FROST_VECTOR_MESSAGE, _rustFrostSignature());
+
+        assertTrue(valid, "Rust FROST signature rejected");
+    }
+
+    // -----------------------------------------------------
+    // Test 26: Reject Modified Message
+    // -----------------------------------------------------
+
+    function testRejectsModifiedFrostMessage() public {
+        PBTAExecutorFrostHarness executor = _deployReferenceFrostExecutor();
+
+        bytes32 modifiedMessage = bytes32(uint256(FROST_VECTOR_MESSAGE) ^ 1);
+
+        bool valid = executor.verifySignatureForTest(modifiedMessage, _rustFrostSignature());
+
+        assertFalse(valid);
+    }
+
+    // -----------------------------------------------------
+    // Test 27: Reject Modified Signature Scalar
+    // -----------------------------------------------------
+
+    function testRejectsModifiedFrostScalar() public {
+        PBTAExecutorFrostHarness executor = _deployReferenceFrostExecutor();
+
+        bytes memory signature = _rustFrostSignature();
+
+        signature[64] = bytes1(uint8(signature[64]) ^ uint8(1));
+
+        bool valid = executor.verifySignatureForTest(FROST_VECTOR_MESSAGE, signature);
+
+        assertFalse(valid);
+    }
+
+    // -----------------------------------------------------
+    // Test 28: Reject Incorrect Signature Length
+    // -----------------------------------------------------
+
+    function testRejectsMalformedFrostSignatureLength() public {
+        PBTAExecutorFrostHarness executor = _deployReferenceFrostExecutor();
+
+        bytes memory malformedSignature = new bytes(64);
+
+        vm.expectRevert(PBTAExecutor.MalformedFrostSignature.selector);
+
+        executor.verifySignatureForTest(FROST_VECTOR_MESSAGE, malformedSignature);
+    }
+
+    // -----------------------------------------------------
+    // Test 29: Reject Invalid SEC1 Prefix
+    // -----------------------------------------------------
+
+    function testRejectsInvalidCompressedPointPrefix() public {
+        PBTAExecutorFrostHarness executor = _deployReferenceFrostExecutor();
+
+        bytes memory signature = _rustFrostSignature();
+
+        signature[0] = bytes1(0x04);
+
+        vm.expectRevert(PBTAExecutor.MalformedFrostSignature.selector);
+
+        executor.verifySignatureForTest(FROST_VECTOR_MESSAGE, signature);
+    }
+
+    // -----------------------------------------------------
+    // Test 30: Reject Invalid Commitment X Coordinate
+    // -----------------------------------------------------
+
+    function testRejectsInvalidFrostCommitmentPoint() public {
+        PBTAExecutorFrostHarness executor = _deployReferenceFrostExecutor();
+
+        bytes memory signature = _rustFrostSignature();
+
+        // Set the compressed R.x coordinate to an invalid value.
+        for (uint256 i = 1; i <= 32; ++i) {
+            signature[i] = bytes1(0xff);
+        }
+
+        vm.expectRevert(PBTAExecutor.InvalidFrostCommitmentPoint.selector);
+
+        executor.verifySignatureForTest(FROST_VECTOR_MESSAGE, signature);
+    }
+
+    // -----------------------------------------------------
+    // Test 31: Reject Signature For Different Authorization
+    // -----------------------------------------------------
+
+    function testRejectsSignatureForDifferentAuthorizationDigest() public {
+        PBTAExecutorFrostHarness executor = _deployReferenceFrostExecutor();
+
+        (
+            PBTAExecutor.AuthorizationV1 memory auth,
+            PBTAExecutor.Action memory action,
+            bytes32 workflowInstanceId,
+            uint32 stepCount,
+            bytes32[] memory proof
+        ) = _makeValidRequest(executor);
+
+        // This authorization has a different digest from
+        // FROST_VECTOR_MESSAGE, which the reference signature covers.
+
+        vm.expectRevert(PBTAExecutor.InvalidFrostSignature.selector);
+
+        executor.validateAuthorizationWithSignature(
+            auth, action, workflowInstanceId, stepCount, proof, _rustFrostSignature()
+        );
     }
 }

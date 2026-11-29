@@ -2,6 +2,7 @@
 pragma solidity ^0.8.20;
 
 import {PBTAWorkflow} from "./PBTAWorkflow.sol";
+import {FROSTVerifier} from "./FROSTVerifier.sol";
 
 /// @title PBTAExecutor
 /// @notice PBTA deployment configuration, workflow state,
@@ -127,6 +128,10 @@ contract PBTAExecutor {
     error AuthorizationAlreadyExecuted(bytes32 digest);
     error WorkflowStepAlreadyExecuted(bytes32 workflowRoot, uint32 stepIndex);
 
+    error MalformedFrostSignature();
+    error InvalidFrostCommitmentPoint();
+    error InvalidFrostSignature();
+
     // -----------------------------------------------------
     // Events
     // -----------------------------------------------------
@@ -205,6 +210,41 @@ contract PBTAExecutor {
         bytes32[] calldata workflowProof
     ) external view returns (bytes32 authorizationDigest) {
         return _validateAuthorization(auth, action, workflowInstanceId, stepCount, workflowProof);
+    }
+
+    // -----------------------------------------------------
+    // Stage 3: Authorization + FROST Signature Validation
+    // -----------------------------------------------------
+
+    /// @notice Validate an authorization and its FROST signature.
+    ///
+    /// @param auth AuthorizationV1 structure.
+    /// @param action Submitted action.
+    /// @param workflowInstanceId Unique workflow instance.
+    /// @param stepCount Number of workflow steps.
+    /// @param workflowProof Merkle membership proof.
+    /// @param signature Serialized FROST signature:
+    ///        compressed R (33 bytes) || z (32 bytes).
+    ///
+    /// @return authorizationDigest Canonical PBTA authorization digest.
+    ///
+    /// @dev This function is read-only. It does not execute an action
+    ///      or consume authorization state.
+    function validateAuthorizationWithSignature(
+        AuthorizationV1 calldata auth,
+        Action calldata action,
+        bytes32 workflowInstanceId,
+        uint32 stepCount,
+        bytes32[] calldata workflowProof,
+        bytes calldata signature
+    ) external view returns (bytes32 authorizationDigest) {
+        // 1. Perform all Stage 2 authorization checks.
+        authorizationDigest = _validateAuthorization(auth, action, workflowInstanceId, stepCount, workflowProof);
+
+        // 2. Verify the threshold signature against the exact digest.
+        if (!_verifyFrostSignature(authorizationDigest, signature)) {
+            revert InvalidFrostSignature();
+        }
     }
 
     // -----------------------------------------------------
@@ -348,6 +388,115 @@ contract PBTAExecutor {
         assembly ("memory-safe") {
             selector := calldataload(data.offset)
         }
+    }
+
+    // -----------------------------------------------------
+    // FROST Signature Verification
+    // -----------------------------------------------------
+
+    /// @dev Verify a serialized FROST signature.
+    ///
+    /// Signature layout:
+    ///     [0]      : SEC1 compressed-point prefix (02 or 03)
+    ///     [1..32]  : R.x
+    ///     [33..64] : z
+    ///
+    /// The Y coordinate is reconstructed using the EVM
+    /// modular-exponentiation precompile at address 0x05.
+    function _verifyFrostSignature(bytes32 digest, bytes calldata signature) internal view returns (bool) {
+        if (signature.length != 65) {
+            revert MalformedFrostSignature();
+        }
+
+        uint8 prefix;
+        uint256 rx;
+        uint256 z;
+
+        assembly ("memory-safe") {
+            prefix := byte(0, calldataload(signature.offset))
+            rx := calldataload(add(signature.offset, 1))
+            z := calldataload(add(signature.offset, 33))
+        }
+
+        if (prefix != 0x02 && prefix != 0x03) {
+            revert MalformedFrostSignature();
+        }
+
+        if (rx >= FIELD_MODULUS) {
+            revert InvalidFrostCommitmentPoint();
+        }
+
+        bool oddY = prefix == 0x03;
+
+        (bool success, uint256 ry) = _recoverCompressedPointY(rx, oddY);
+
+        if (!success) {
+            revert InvalidFrostCommitmentPoint();
+        }
+
+        // Verify against the active group public key.
+        return FROSTVerifier.verify(digest, groupPublicKeyX, groupPublicKeyY, rx, ry, z);
+    }
+
+    // -----------------------------------------------------
+    // SEC1 Compressed Point Decompression
+    // -----------------------------------------------------
+
+    /// @dev Recover the Y coordinate from a compressed
+    ///      secp256k1 point.
+    ///
+    /// Curve equation:
+    ///
+    ///     y² = x³ + 7 mod FIELD_MODULUS
+    ///
+    /// Since secp256k1's field modulus satisfies:
+    ///
+    ///     p mod 4 = 3
+    ///
+    /// A square root can be calculated using:
+    ///
+    ///     y = (x³ + 7)^((p + 1) / 4) mod p
+    ///
+    /// The parity prefix selects between the two roots.
+    function _recoverCompressedPointY(uint256 x, bool oddY) private view returns (bool success, uint256 y) {
+        uint256 xSquared = mulmod(x, x, FIELD_MODULUS);
+
+        uint256 xCubed = mulmod(xSquared, x, FIELD_MODULUS);
+
+        uint256 rhs = addmod(xCubed, 7, FIELD_MODULUS);
+
+        uint256 exponent = (FIELD_MODULUS + 1) / 4;
+
+        // EVM MODEXP precompile input:
+        // base length || exponent length || modulus length
+        // || base || exponent || modulus
+        bytes memory input = abi.encode(uint256(32), uint256(32), uint256(32), rhs, exponent, FIELD_MODULUS);
+
+        (bool callSuccess, bytes memory output) = address(5).staticcall(input);
+
+        if (!callSuccess || output.length != 32) {
+            return (false, 0);
+        }
+
+        y = abi.decode(output, (uint256));
+
+        // Verify that a valid square root was returned.
+        if (mulmod(y, y, FIELD_MODULUS) != rhs) {
+            return (false, 0);
+        }
+
+        uint256 desiredParity = oddY ? 1 : 0;
+
+        // Select the root matching the compressed-point prefix.
+        if ((y & 1) != desiredParity) {
+            if (y == 0) {
+                return (false, 0);
+            }
+
+            y = FIELD_MODULUS - y;
+        }
+
+        return (true, y);
     }
 
     // -----------------------------------------------------

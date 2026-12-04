@@ -24,22 +24,48 @@ contract PBTAExecutor {
     // -----------------------------------------------------
 
     uint16 public constant SUPPORTED_PROTOCOL_VERSION = 1;
+    uint16 public constant MAX_DKG_PARTICIPANTS = 255;
 
     // Keep camelCase to preserve the existing public getter ABI.
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
-    bytes32 public immutable activeGroupKeyId;
+    bytes32 public activeGroupKeyId;
 
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
-    uint64 public immutable activeEpoch;
+    uint64 public activeEpoch;
 
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
-    uint256 public immutable groupPublicKeyX;
+    uint256 public groupPublicKeyX;
 
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
-    uint256 public immutable groupPublicKeyY;
+    uint256 public groupPublicKeyY;
 
     // forge-lint: disable-next-line(screaming-snake-case-immutable)
     uint256 public immutable deploymentChainId;
+
+    // -----------------------------------------------------
+    // Group-Key Governance
+    // -----------------------------------------------------
+
+    address public owner;
+    address public pendingOwner;
+
+    struct GroupKeyRecord {
+        uint64 epoch;
+        uint256 publicKeyX;
+        uint256 publicKeyY;
+        uint16 threshold;
+        uint16 participantCount;
+        bytes32 rosterHash;
+        bytes32 transcriptHash;
+        uint64 activatedAt;
+        uint64 retiredAt;
+        bool known;
+    }
+
+    mapping(bytes32 => GroupKeyRecord) public groupKeyRecords;
+
+    /// @notice Prevents a DKG ceremony identifier from being activated twice.
+    mapping(bytes32 => bool) public usedDkgCeremonies;
 
     // -----------------------------------------------------
     // Authorization Structure
@@ -108,6 +134,15 @@ contract PBTAExecutor {
     error InvalidAllowedTarget();
     error InvalidAllowedSelector();
 
+    error UnauthorizedGroupAdmin();
+    error InvalidOwnershipTransfer();
+    error NoPendingOwner();
+    error InvalidGroupKeyMetadata();
+    error InvalidEpochTransition(uint64 currentEpoch, uint64 providedEpoch);
+    error PreviousGroupKeyMismatch(bytes32 expected, bytes32 provided);
+    error GroupKeyAlreadyKnown(bytes32 groupKeyId);
+    error DkgCeremonyAlreadyUsed(bytes32 ceremonyId);
+
     error UnsupportedProtocolVersion(uint16 provided);
     error WrongChainId(uint256 provided);
     error WrongExecutorAddress(address provided);
@@ -137,6 +172,19 @@ contract PBTAExecutor {
     // -----------------------------------------------------
 
     event GroupConfigurationInstalled(bytes32 indexed groupKeyId, uint64 epoch, uint256 publicKeyX, uint256 publicKeyY);
+    event GroupKeyActivated(
+        bytes32 indexed groupKeyId,
+        bytes32 indexed previousGroupKeyId,
+        bytes32 indexed ceremonyId,
+        uint64 epoch,
+        uint16 threshold,
+        uint16 participantCount,
+        bytes32 rosterHash,
+        bytes32 transcriptHash
+    );
+    event GroupKeyRetired(bytes32 indexed groupKeyId, uint64 epoch, uint64 retiredAt);
+    event OwnershipTransferStarted(address indexed currentOwner, address indexed pendingOwner);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
     event AllowedActionConfigured(address indexed target, bytes4 indexed selector);
 
@@ -164,6 +212,11 @@ contract PBTAExecutor {
             revert InvalidAllowlist();
         }
 
+        if (epoch_ == 0) {
+            revert InvalidEpochTransition(0, epoch_);
+        }
+
+        owner = msg.sender;
         activeGroupKeyId = groupKeyId_;
         activeEpoch = epoch_;
 
@@ -171,6 +224,21 @@ contract PBTAExecutor {
         groupPublicKeyY = publicKeyY_;
 
         deploymentChainId = block.chainid;
+
+        // The constructor configuration is the trusted bootstrap key.
+        // Its historical DKG metadata may predate the lifecycle registry.
+        groupKeyRecords[groupKeyId_] = GroupKeyRecord({
+            epoch: epoch_,
+            publicKeyX: publicKeyX_,
+            publicKeyY: publicKeyY_,
+            threshold: 0,
+            participantCount: 0,
+            rosterHash: bytes32(0),
+            transcriptHash: bytes32(0),
+            activatedAt: uint64(block.timestamp),
+            retiredAt: 0,
+            known: true
+        });
 
         for (uint256 i = 0; i < allowedTargets_.length; ++i) {
             address target = allowedTargets_[i];
@@ -190,6 +258,215 @@ contract PBTAExecutor {
         }
 
         emit GroupConfigurationInstalled(groupKeyId_, epoch_, publicKeyX_, publicKeyY_);
+    }
+
+    modifier onlyOwner() {
+        if (msg.sender != owner) {
+            revert UnauthorizedGroupAdmin();
+        }
+        _;
+    }
+
+    /// @notice Starts a two-step ownership transfer to a governance account.
+    /// @dev Deploy with a multisig/timelock as owner for production deployments.
+    function transferOwnership(address newOwner) external onlyOwner {
+        if (newOwner == address(0) || newOwner == owner) {
+            revert InvalidOwnershipTransfer();
+        }
+        pendingOwner = newOwner;
+        emit OwnershipTransferStarted(owner, newOwner);
+    }
+
+    /// @notice Completes a previously proposed ownership transfer.
+    function acceptOwnership() external {
+        if (msg.sender != pendingOwner || pendingOwner == address(0)) {
+            revert NoPendingOwner();
+        }
+        address previousOwner = owner;
+        owner = pendingOwner;
+        pendingOwner = address(0);
+        emit OwnershipTransferred(previousOwner, owner);
+    }
+
+    /// @notice Computes the canonical hash of an ordered FROST participant roster.
+    /// @dev Each bytes32 identifier is the big-endian 32-byte serialization of a
+    ///      nonzero secp256k1 scalar, matching frost-core 3.0.0 Identifier::serialize().
+    function computeRosterHash(bytes32[] calldata participantIds) public pure returns (bytes32) {
+        uint256 participantCount = participantIds.length;
+        if (participantCount < 2 || participantCount > MAX_DKG_PARTICIPANTS) {
+            revert InvalidGroupKeyMetadata();
+        }
+
+        uint256 previous;
+        for (uint256 i = 0; i < participantCount; ++i) {
+            uint256 participant = uint256(participantIds[i]);
+            if (participant == 0 || participant >= GROUP_ORDER || participant <= previous) {
+                revert InvalidGroupKeyMetadata();
+            }
+            previous = participant;
+        }
+
+        // ABI word for uint16 count, followed by each 32-byte big-endian ID.
+        bytes memory preimage = bytes.concat(
+            bytes("PBTA-FROST-ROSTER-v1"),
+            hex"00",
+            abi.encode(uint16(participantCount)),
+            abi.encodePacked(participantIds)
+        );
+        return keccak256(preimage);
+    }
+
+    /// @notice Computes the deterministic PBTA group-key identifier for a DKG result.
+    /// @dev Must match pbta_signer::dkg::derive_group_key_id exactly.
+    function computeGroupKeyId(
+        bytes32 ceremonyId,
+        bytes32 previousGroupKeyId,
+        uint64 epoch,
+        uint16 threshold,
+        uint16 participantCount,
+        bytes32 rosterHash,
+        bytes32 transcriptHash,
+        uint256 publicKeyX,
+        uint256 publicKeyY
+    ) public view returns (bytes32) {
+        return computeGroupKeyIdForContext(
+            deploymentChainId,
+            address(this),
+            ceremonyId,
+            previousGroupKeyId,
+            epoch,
+            threshold,
+            participantCount,
+            rosterHash,
+            transcriptHash,
+            publicKeyX,
+            publicKeyY
+        );
+    }
+
+    /// @notice Pure form of the group-key identifier derivation for cross-language vectors.
+    /// @dev Production activation uses `computeGroupKeyId`, which supplies the immutable
+    ///      deployment chain ID and this executor address. This pure function supports
+    ///      Rust/Solidity known-answer tests.
+    function computeGroupKeyIdForContext(
+        uint256 chainId,
+        address executorContract,
+        bytes32 ceremonyId,
+        bytes32 previousGroupKeyId,
+        uint64 epoch,
+        uint16 threshold,
+        uint16 participantCount,
+        bytes32 rosterHash,
+        bytes32 transcriptHash,
+        uint256 publicKeyX,
+        uint256 publicKeyY
+    ) public pure returns (bytes32) {
+        return keccak256(
+            bytes.concat(
+                bytes("PBTA-FROST-GROUP-v1"),
+                abi.encode(
+                    chainId,
+                    executorContract,
+                    ceremonyId,
+                    previousGroupKeyId,
+                    epoch,
+                    threshold,
+                    participantCount,
+                    rosterHash,
+                    transcriptHash,
+                    publicKeyX,
+                    publicKeyY
+                )
+            )
+        );
+    }
+
+    /// @notice Activates a completed DKG result as the next group-key epoch.
+    /// @dev The owner is attesting that the off-chain DKG ceremony completed
+    ///      with authenticated broadcast and confidential authenticated peer
+    ///      channels. This contract cannot independently verify the DKG transcript.
+    function activateGroupKey(
+        bytes32 ceremonyId,
+        bytes32 previousGroupKeyId,
+        uint64 newEpoch,
+        uint16 threshold,
+        bytes32[] calldata participantIds,
+        bytes32 transcriptHash,
+        uint256 publicKeyX,
+        uint256 publicKeyY
+    ) external onlyOwner returns (bytes32 newGroupKeyId) {
+        bytes32 rosterHash = computeRosterHash(participantIds);
+        uint16 participantCount = uint16(participantIds.length);
+        if (previousGroupKeyId != activeGroupKeyId) {
+            revert PreviousGroupKeyMismatch(activeGroupKeyId, previousGroupKeyId);
+        }
+        if (activeEpoch == type(uint64).max || newEpoch != activeEpoch + 1) {
+            revert InvalidEpochTransition(activeEpoch, newEpoch);
+        }
+        if (ceremonyId == bytes32(0) || threshold < 2 || participantCount < threshold || transcriptHash == bytes32(0)) {
+            revert InvalidGroupKeyMetadata();
+        }
+        if (usedDkgCeremonies[ceremonyId]) {
+            revert DkgCeremonyAlreadyUsed(ceremonyId);
+        }
+        if (!_isValidGroupPublicKey(publicKeyX, publicKeyY)) {
+            revert InvalidGroupPublicKey();
+        }
+
+        newGroupKeyId = computeGroupKeyId(
+            ceremonyId,
+            previousGroupKeyId,
+            newEpoch,
+            threshold,
+            participantCount,
+            rosterHash,
+            transcriptHash,
+            publicKeyX,
+            publicKeyY
+        );
+        if (newGroupKeyId == bytes32(0)) {
+            revert InvalidGroupKeyId();
+        }
+        if (groupKeyRecords[newGroupKeyId].known) {
+            revert GroupKeyAlreadyKnown(newGroupKeyId);
+        }
+
+        usedDkgCeremonies[ceremonyId] = true;
+
+        bytes32 retiredGroupKeyId = activeGroupKeyId;
+        GroupKeyRecord storage oldRecord = groupKeyRecords[retiredGroupKeyId];
+        oldRecord.retiredAt = uint64(block.timestamp);
+        emit GroupKeyRetired(retiredGroupKeyId, oldRecord.epoch, oldRecord.retiredAt);
+
+        activeGroupKeyId = newGroupKeyId;
+        activeEpoch = newEpoch;
+        groupPublicKeyX = publicKeyX;
+        groupPublicKeyY = publicKeyY;
+
+        groupKeyRecords[newGroupKeyId] = GroupKeyRecord({
+            epoch: newEpoch,
+            publicKeyX: publicKeyX,
+            publicKeyY: publicKeyY,
+            threshold: threshold,
+            participantCount: participantCount,
+            rosterHash: rosterHash,
+            transcriptHash: transcriptHash,
+            activatedAt: uint64(block.timestamp),
+            retiredAt: 0,
+            known: true
+        });
+
+        emit GroupConfigurationInstalled(newGroupKeyId, newEpoch, publicKeyX, publicKeyY);
+        emit GroupKeyActivated(
+            newGroupKeyId,
+            retiredGroupKeyId,
+            ceremonyId,
+            newEpoch,
+            threshold,
+            participantCount,
+            rosterHash,
+            transcriptHash
+        );
     }
 
     // -----------------------------------------------------

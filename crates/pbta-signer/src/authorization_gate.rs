@@ -2,7 +2,7 @@
 
 //! Persistent signer-side authorization and FROST nonce enforcement.
 
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256, U256};
 use frost_secp256k1 as frost;
 use pbta_types::{authorization_digest, AuthorizationV1};
 
@@ -12,6 +12,10 @@ use crate::nonce_store::{NonceStore, NonceStoreError};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthorizationBinding {
     digest: B256,
+    chain_id: U256,
+    executor_contract: Address,
+    group_key_id: B256,
+    epoch: u64,
     policy_id: B256,
     input_commitment_root: B256,
     session_id: B256,
@@ -21,6 +25,10 @@ impl AuthorizationBinding {
     pub fn from_authorization(auth: &AuthorizationV1) -> Self {
         Self {
             digest: authorization_digest(auth),
+            chain_id: auth.chain_id,
+            executor_contract: auth.executor_contract,
+            group_key_id: auth.group_key_id,
+            epoch: auth.epoch,
             policy_id: auth.policy_id,
             input_commitment_root: auth.input_commitment_root,
             session_id: auth.session_id,
@@ -29,6 +37,22 @@ impl AuthorizationBinding {
 
     pub fn digest(&self) -> B256 {
         self.digest
+    }
+
+    pub fn chain_id(&self) -> U256 {
+        self.chain_id
+    }
+
+    pub fn executor_contract(&self) -> Address {
+        self.executor_contract
+    }
+
+    pub fn group_key_id(&self) -> B256 {
+        self.group_key_id
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub fn policy_id(&self) -> B256 {

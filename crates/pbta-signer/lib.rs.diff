@@ -1,0 +1,21 @@
+--- a/crates/pbta-signer/src/lib.rs
++++ b/crates/pbta-signer/src/lib.rs
+@@ -3,6 +3,7 @@
+ //! FROST threshold signing implementation for PBTA.
+ 
+ pub mod authorization_gate;
++pub mod mpc_gate;
+ mod nonce_store;
+ 
+ pub use authorization_gate::{
+@@ -11,4 +12,10 @@
+     LocalAuthorizationGate, PersistentAuthorizedSigningSession, SignerError,
+ };
+ 
++pub use mpc_gate::{
++    load_local_key_32, load_mpc_receipt_key, MpcGateConfig, MpcGateInitError,
++    MpcLocalAuthorizationGate,
++    PrivatePolicyInput,
++};
++
+ pub use nonce_store::{NonceStore, NonceStoreError};

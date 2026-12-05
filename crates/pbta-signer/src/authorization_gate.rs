@@ -19,6 +19,9 @@ pub struct AuthorizationBinding {
     policy_id: B256,
     input_commitment_root: B256,
     session_id: B256,
+    protocol_version: u16,
+    action_hash: B256,
+    expiry: u64,
 }
 
 impl AuthorizationBinding {
@@ -32,6 +35,9 @@ impl AuthorizationBinding {
             policy_id: auth.policy_id,
             input_commitment_root: auth.input_commitment_root,
             session_id: auth.session_id,
+            protocol_version: auth.protocol_version,
+            action_hash: auth.action_hash,
+            expiry: auth.expiry,
         }
     }
 
@@ -66,6 +72,18 @@ impl AuthorizationBinding {
     pub fn session_id(&self) -> B256 {
         self.session_id
     }
+
+    pub fn protocol_version(&self) -> u16 {
+        self.protocol_version
+    }
+
+    pub fn action_hash(&self) -> B256 {
+        self.action_hash
+    }
+
+    pub fn expiry(&self) -> u64 {
+        self.expiry
+    }
 }
 
 /// Fail-closed outcomes from a signer's local authorization gate.
@@ -81,8 +99,11 @@ pub enum AuthorizationGateError {
 /// Production implementations must connect this interface to the
 /// signer's actual MPC evaluation and integrity/MAC checks.
 pub trait LocalAuthorizationGate {
-    fn verify_approval(&self, binding: &AuthorizationBinding)
-        -> Result<(), AuthorizationGateError>;
+    fn verify_approval(
+        &self,
+        binding: &AuthorizationBinding,
+        signer_identifier: &[u8],
+    ) -> Result<(), AuthorizationGateError>;
 }
 
 /// Persistent signing-session handle.
@@ -130,7 +151,9 @@ where
 {
     let binding = AuthorizationBinding::from_authorization(authorization);
 
-    gate.verify_approval(&binding).map_err(SignerError::Gate)?;
+    let signer_identifier = key_package.identifier().serialize();
+    gate.verify_approval(&binding, &signer_identifier)
+        .map_err(SignerError::Gate)?;
 
     let (nonces, _) = frost::round1::commit(key_package.signing_share(), rng);
 
@@ -168,7 +191,9 @@ where
 {
     let binding = AuthorizationBinding::from_authorization(authorization);
 
-    gate.verify_approval(&binding).map_err(SignerError::Gate)?;
+    let signer_identifier = key_package.identifier().serialize();
+    gate.verify_approval(&binding, &signer_identifier)
+        .map_err(SignerError::Gate)?;
 
     let commitments = store
         .pending_commitments(
@@ -212,7 +237,8 @@ where
     }
 
     // Revalidate local authorization before consuming the nonce.
-    gate.verify_approval(&expected_binding)
+    let signer_identifier = key_package.identifier().serialize();
+    gate.verify_approval(&expected_binding, &signer_identifier)
         .map_err(SignerError::Gate)?;
 
     // The coordinator cannot substitute another message.

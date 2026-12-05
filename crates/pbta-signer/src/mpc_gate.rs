@@ -1,0 +1,1249 @@
+#![forbid(unsafe_code)]
+
+//! Signer-local MP-SPDZ/MASCOT execution gate for PBTA.
+//!
+//! A successful gate result is accepted only after the local MASCOT process
+//! exits successfully and the local party's private output is parsed. A
+//! durable, AEAD-protected receipt prevents a second MASCOT execution for the
+//! same session and allows the existing persistent FROST flow to re-check the
+//! exact authorization after a restart.
+
+use pbta_types::authorization::PBTA_PROTOCOL_VERSION;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use alloy_primitives::{keccak256, Address, B256, U256};
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    XChaCha20Poly1305, XNonce,
+};
+use rand::RngCore;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use zeroize::Zeroizing;
+
+use crate::authorization_gate::{
+    AuthorizationBinding, AuthorizationGateError, LocalAuthorizationGate,
+};
+
+const MPC_CONTEXT_TAG: &[u8] = b"PBTA-MPC-CTX-v1";
+const RECEIPT_AAD_TAG: &[u8] = b"PBTA-MPC-RECEIPT-AAD-v1\0";
+const RECEIPT_PAYLOAD_TAG: &[u8] = b"PBTA-MPC-RECEIPT-v1\0";
+const RECEIPT_NONCE_LENGTH: usize = 24;
+const POLICY_SECURITY_PARAMETER: u16 = 40;
+const MAX_OUTPUT_BYTES: u64 = 512;
+
+const RECEIPT_PENDING: u8 = 0;
+const RECEIPT_ACCEPTED: u8 = 1;
+const RECEIPT_DENIED: u8 = 2;
+
+/// One party's private PolicyV1 inputs. These values are written only to a
+/// mode-0600, run-scoped MP-SPDZ input file; they are never command arguments.
+#[derive(Clone, Copy)]
+pub struct PrivatePolicyInput {
+    pub capacity: i128,
+    pub compliant: i128,
+    pub risk: i128,
+}
+
+/// Local, signer-controlled execution configuration. Every signer must load
+/// its own copy from trusted local configuration, not from the coordinator.
+pub struct MpcGateConfig {
+    pub repository_root: PathBuf,
+    pub mp_spdz_home: PathBuf,
+    pub run_root: PathBuf,
+    pub party_id: u16,
+    pub party_count: u16,
+    pub requested_amount: u64,
+    pub max_total_risk: u64,
+    pub first_party_host: String,
+    /// Enable MP-SPDZ TLS transport (`mascot-party.x -e`). This must be true
+    /// for multi-host deployments unless an independently authenticated,
+    /// integrity-protected network tunnel protects every party channel.
+    pub encrypted_transport: bool,
+    pub port_base: u16,
+    pub timeout: Duration,
+    pub approved_policy_id: B256,
+    /// Locally active execution domain. These must come from trusted deployment configuration.
+    pub expected_chain_id: U256,
+    pub expected_executor_contract: Address,
+    /// Action hash that the locally derived requested_amount was checked against.
+    /// The application must derive both from the validated action, not coordinator metadata.
+    pub expected_action_hash: B256,
+    /// Locally active group configuration; must match AuthorizationV1.
+    pub expected_group_key_id: B256,
+    pub expected_epoch: u64,
+    /// Canonical serialized FROST Identifier expected for this MP-SPDZ party.
+    /// This binds `party_id` to the local key package before any nonce is made.
+    pub expected_frost_identifier: Vec<u8>,
+    pub private_input: PrivatePolicyInput,
+}
+
+/// Initialization failures for the MASCOT authorization gate.
+#[derive(Debug)]
+pub enum MpcGateInitError {
+    Io(std::io::Error),
+    Database(rusqlite::Error),
+    InvalidConfiguration(&'static str),
+    InvalidReceiptKey,
+}
+
+impl std::fmt::Display for MpcGateInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for MpcGateInitError {}
+
+impl From<std::io::Error> for MpcGateInitError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<rusqlite::Error> for MpcGateInitError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+/// Read a separately provisioned 32-byte gate-receipt key. The key file must
+/// be a regular file with restrictive permissions; it is never auto-created.
+pub fn load_local_key_32(path: impl AsRef<Path>) -> Result<Zeroizing<[u8; 32]>, MpcGateInitError> {
+    let path = path.as_ref();
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(MpcGateInitError::InvalidReceiptKey);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(MpcGateInitError::InvalidReceiptKey);
+        }
+    }
+
+    let mut file = File::open(path)?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.read_to_end(&mut bytes)?;
+    let key: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| MpcGateInitError::InvalidReceiptKey)?;
+    Ok(Zeroizing::new(key))
+}
+
+/// Durable local receipt-backed implementation of `LocalAuthorizationGate`.
+///
+/// The receipt is a local integrity record, not a portable cryptographic proof
+/// for another machine. A signer must keep this process, database, key, and
+/// private input under its own administrative control.
+pub struct MpcLocalAuthorizationGate {
+    config: MpcGateConfig,
+    receipts: MpcReceiptStore,
+    executor: Box<dyn MpcPartyExecutor + Send + Sync>,
+}
+
+impl MpcLocalAuthorizationGate {
+    /// Open the production process-backed gate. The receipt key must be
+    /// independently provisioned for this signer and distinct from the FROST
+    /// nonce-store encryption key.
+    pub fn open(
+        config: MpcGateConfig,
+        receipt_database: impl AsRef<Path>,
+        receipt_key: Zeroizing<[u8; 32]>,
+    ) -> Result<Self, MpcGateInitError> {
+        validate_config(&config)?;
+        let receipts = MpcReceiptStore::open(receipt_database, receipt_key)?;
+        Ok(Self {
+            config,
+            receipts,
+            executor: Box::new(ProcessMpcPartyExecutor),
+        })
+    }
+
+    fn verify_bound_approval(
+        &self,
+        binding: &AuthorizationBinding,
+    ) -> Result<(), AuthorizationGateError> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| AuthorizationGateError::Unavailable)?
+            .as_secs();
+        if binding.protocol_version() != PBTA_PROTOCOL_VERSION || now > binding.expiry() {
+            return Err(AuthorizationGateError::IntegrityCheckFailed);
+        }
+
+        if binding.policy_id() != self.config.approved_policy_id
+            || binding.chain_id() != self.config.expected_chain_id
+            || binding.executor_contract() != self.config.expected_executor_contract
+            || binding.action_hash() != self.config.expected_action_hash
+            || binding.group_key_id() != self.config.expected_group_key_id
+            || binding.epoch() != self.config.expected_epoch
+        {
+            return Err(AuthorizationGateError::IntegrityCheckFailed);
+        }
+
+        let context_id = derive_mpc_context_id(binding);
+        let receipt_context_id = derive_receipt_context_id(context_id, &self.config);
+        match self
+            .receipts
+            .get_or_reserve(binding, receipt_context_id)
+            .map_err(|_| AuthorizationGateError::IntegrityCheckFailed)?
+        {
+            ReceiptState::Accepted => return Ok(()),
+            ReceiptState::Denied => return Err(AuthorizationGateError::Denied),
+            ReceiptState::Pending => return Err(AuthorizationGateError::Unavailable),
+            ReceiptState::Reserved => {}
+        }
+
+        // The PENDING receipt was committed before invoking MP-SPDZ. If this
+        // process crashes or the MPC run aborts, this session cannot be retried.
+        let accepted = self.executor.execute(&self.config, binding, context_id)?;
+
+        self.receipts
+            .complete(binding, receipt_context_id, accepted)
+            .map_err(|_| AuthorizationGateError::IntegrityCheckFailed)?;
+
+        if accepted {
+            Ok(())
+        } else {
+            Err(AuthorizationGateError::Denied)
+        }
+    }
+}
+
+impl LocalAuthorizationGate for MpcLocalAuthorizationGate {
+    fn verify_approval(
+        &self,
+        binding: &AuthorizationBinding,
+        signer_identifier: &[u8],
+    ) -> Result<(), AuthorizationGateError> {
+        // Bind this local MPC party to its configured FROST participant.
+        if signer_identifier != self.config.expected_frost_identifier.as_slice() {
+            return Err(AuthorizationGateError::IntegrityCheckFailed);
+        }
+
+        self.verify_bound_approval(binding)
+    }
+}
+
+fn validate_config(config: &MpcGateConfig) -> Result<(), MpcGateInitError> {
+    if !(2..=16).contains(&config.party_count) || config.party_id >= config.party_count {
+        return Err(MpcGateInitError::InvalidConfiguration(
+            "invalid MP-SPDZ party mapping",
+        ));
+    }
+    if config.requested_amount == 0
+        || config.requested_amount > u64::from(config.party_count) * 1_000_000_000
+        || config.max_total_risk > u64::from(config.party_count) * 10_000
+    {
+        return Err(MpcGateInitError::InvalidConfiguration(
+            "PolicyV1 public parameter out of range",
+        ));
+    }
+    if config.first_party_host.is_empty()
+        || config.first_party_host.len() > 255
+        || config.port_base == 0
+        || u32::from(config.port_base) + u32::from(config.party_count) > u32::from(u16::MAX)
+    {
+        return Err(MpcGateInitError::InvalidConfiguration(
+            "invalid MP-SPDZ network configuration",
+        ));
+    }
+    if config.timeout.is_zero() || config.expected_frost_identifier.is_empty() {
+        return Err(MpcGateInitError::InvalidConfiguration(
+            "invalid timeout or FROST identifier mapping",
+        ));
+    }
+    if config.private_input.capacity < 0
+        || config.private_input.capacity > 1_000_000_000
+        || !(0..=1).contains(&config.private_input.compliant)
+        || config.private_input.risk < 0
+        || config.private_input.risk > 10_000
+    {
+        return Err(MpcGateInitError::InvalidConfiguration(
+            "local private input is outside PolicyV1 bounds",
+        ));
+    }
+    if !config.mp_spdz_home.join("mascot-party.x").is_file() {
+        return Err(MpcGateInitError::InvalidConfiguration(
+            "mascot-party.x is missing",
+        ));
+    }
+    if !config
+        .repository_root
+        .join("mpc/scripts/prepare-policy.sh")
+        .is_file()
+    {
+        return Err(MpcGateInitError::InvalidConfiguration(
+            "prepare-policy.sh is missing",
+        ));
+    }
+    Ok(())
+}
+
+fn derive_receipt_context_id(mpc_context_id: B256, config: &MpcGateConfig) -> B256 {
+    let mut preimage =
+        Vec::with_capacity(28 + 32 + 2 + 8 + 8 + 2 + config.expected_frost_identifier.len());
+    preimage.extend_from_slice(b"PBTA-MPC-RECEIPT-CTX-v1");
+    preimage.extend_from_slice(mpc_context_id.as_slice());
+    preimage.extend_from_slice(&config.party_count.to_be_bytes());
+    preimage.extend_from_slice(&config.requested_amount.to_be_bytes());
+    preimage.extend_from_slice(&config.max_total_risk.to_be_bytes());
+    preimage.extend_from_slice(config.expected_action_hash.as_slice());
+    preimage.extend_from_slice(config.expected_group_key_id.as_slice());
+    preimage.extend_from_slice(&config.expected_epoch.to_be_bytes());
+    preimage.extend_from_slice(&config.party_id.to_be_bytes());
+    preimage.push(u8::from(config.encrypted_transport));
+    preimage.extend_from_slice(&config.expected_frost_identifier);
+    preimage.extend_from_slice(&config.private_input.capacity.to_be_bytes());
+    preimage.extend_from_slice(&config.private_input.compliant.to_be_bytes());
+    preimage.extend_from_slice(&config.private_input.risk.to_be_bytes());
+    keccak256(preimage)
+}
+
+fn derive_mpc_context_id(binding: &AuthorizationBinding) -> B256 {
+    let mut preimage = Vec::with_capacity(MPC_CONTEXT_TAG.len() + 32 * 4);
+    preimage.extend_from_slice(MPC_CONTEXT_TAG);
+    preimage.extend_from_slice(binding.session_id().as_slice());
+    preimage.extend_from_slice(binding.digest().as_slice());
+    preimage.extend_from_slice(binding.policy_id().as_slice());
+    preimage.extend_from_slice(binding.input_commitment_root().as_slice());
+    keccak256(preimage)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiptState {
+    Reserved,
+    Pending,
+    Accepted,
+    Denied,
+}
+
+struct ReceiptRow {
+    context_id: Vec<u8>,
+    nonce: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+
+struct MpcReceiptStore {
+    connection: Mutex<Connection>,
+    encryption_key: Zeroizing<[u8; 32]>,
+}
+
+impl MpcReceiptStore {
+    fn open(
+        path: impl AsRef<Path>,
+        encryption_key: Zeroizing<[u8; 32]>,
+    ) -> Result<Self, MpcGateInitError> {
+        let path = path.as_ref();
+        let parent = path.parent().ok_or(MpcGateInitError::InvalidConfiguration(
+            "receipt database requires a parent directory",
+        ))?;
+        fs::create_dir_all(parent)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let metadata = fs::metadata(parent)?;
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return Err(MpcGateInitError::InvalidConfiguration(
+                    "receipt database directory must be private (mode 0700)",
+                ));
+            }
+        }
+
+        if let Ok(metadata) = fs::symlink_metadata(path) {
+            if !metadata.file_type().is_file() {
+                return Err(MpcGateInitError::InvalidConfiguration(
+                    "receipt database must be a regular file",
+                ));
+            }
+        }
+
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        drop(file);
+
+        let connection = Connection::open(path)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = FULL;
+            PRAGMA trusted_schema = OFF;
+
+            CREATE TABLE IF NOT EXISTS pbta_mpc_receipts (
+                session_id BLOB NOT NULL PRIMARY KEY CHECK(length(session_id) = 32),
+                context_id BLOB NOT NULL CHECK(length(context_id) = 32),
+                encryption_nonce BLOB NOT NULL CHECK(length(encryption_nonce) = 24),
+                ciphertext BLOB NOT NULL,
+                created_at INTEGER NOT NULL
+            ) WITHOUT ROWID;
+
+            CREATE TRIGGER IF NOT EXISTS pbta_mpc_receipts_no_delete
+            BEFORE DELETE ON pbta_mpc_receipts
+            BEGIN
+                SELECT RAISE(ABORT, 'MPC receipts cannot be deleted');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS pbta_mpc_receipts_metadata_immutable
+            BEFORE UPDATE OF session_id, context_id, created_at ON pbta_mpc_receipts
+            BEGIN
+                SELECT RAISE(ABORT, 'MPC receipt metadata is immutable');
+            END;
+            ",
+        )?;
+
+        Ok(Self {
+            connection: Mutex::new(connection),
+            encryption_key,
+        })
+    }
+
+    /// Atomically reserve the session before the MPC process starts. An
+    /// interrupted PENDING record is never silently re-executed.
+    fn get_or_reserve(
+        &self,
+        binding: &AuthorizationBinding,
+        context_id: B256,
+    ) -> Result<ReceiptState, rusqlite::Error> {
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = transaction
+            .query_row(
+                "SELECT context_id, encryption_nonce, ciphertext FROM pbta_mpc_receipts WHERE session_id = ?1",
+                params![binding.session_id().as_slice()],
+                |row| {
+                    Ok(ReceiptRow {
+                        context_id: row.get(0)?,
+                        nonce: row.get(1)?,
+                        ciphertext: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        if let Some(row) = existing {
+            if row.context_id.as_slice() != context_id.as_slice() {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let state = self
+                .decrypt_state(binding, context_id, &row)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            transaction.commit()?;
+            return Ok(match state {
+                RECEIPT_PENDING => ReceiptState::Pending,
+                RECEIPT_ACCEPTED => ReceiptState::Accepted,
+                RECEIPT_DENIED => ReceiptState::Denied,
+                _ => return Err(rusqlite::Error::InvalidQuery),
+            });
+        }
+
+        let (nonce, ciphertext) = self
+            .encrypt_state(binding, context_id, RECEIPT_PENDING)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        transaction.execute(
+            "INSERT INTO pbta_mpc_receipts (session_id, context_id, encryption_nonce, ciphertext, created_at) VALUES (?1, ?2, ?3, ?4, unixepoch())",
+            params![
+                binding.session_id().as_slice(),
+                context_id.as_slice(),
+                nonce.as_slice(),
+                ciphertext,
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(ReceiptState::Reserved)
+    }
+
+    fn complete(
+        &self,
+        binding: &AuthorizationBinding,
+        context_id: B256,
+        accepted: bool,
+    ) -> Result<(), rusqlite::Error> {
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = transaction.query_row(
+            "SELECT context_id, encryption_nonce, ciphertext FROM pbta_mpc_receipts WHERE session_id = ?1",
+            params![binding.session_id().as_slice()],
+            |row| {
+                Ok(ReceiptRow {
+                    context_id: row.get(0)?,
+                    nonce: row.get(1)?,
+                    ciphertext: row.get(2)?,
+                })
+            },
+        )?;
+        if row.context_id.as_slice() != context_id.as_slice()
+            || self
+                .decrypt_state(binding, context_id, &row)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?
+                != RECEIPT_PENDING
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let final_state = if accepted {
+            RECEIPT_ACCEPTED
+        } else {
+            RECEIPT_DENIED
+        };
+        let (nonce, ciphertext) = self
+            .encrypt_state(binding, context_id, final_state)
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let changed = transaction.execute(
+            "UPDATE pbta_mpc_receipts SET encryption_nonce = ?1, ciphertext = ?2 WHERE session_id = ?3 AND context_id = ?4",
+            params![nonce.as_slice(), ciphertext, binding.session_id().as_slice(), context_id.as_slice()],
+        )?;
+        if changed != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        transaction.commit()
+    }
+
+    fn encrypt_state(
+        &self,
+        binding: &AuthorizationBinding,
+        context_id: B256,
+        state: u8,
+    ) -> Result<([u8; RECEIPT_NONCE_LENGTH], Vec<u8>), ()> {
+        let mut nonce = [0u8; RECEIPT_NONCE_LENGTH];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let cipher = XChaCha20Poly1305::new_from_slice(&self.encryption_key[..]).map_err(|_| ())?;
+        let mut plaintext = Vec::with_capacity(RECEIPT_PAYLOAD_TAG.len() + 1);
+        plaintext.extend_from_slice(RECEIPT_PAYLOAD_TAG);
+        plaintext.push(state);
+        let aad = receipt_aad(binding, context_id);
+        let xnonce = XNonce::from(nonce);
+        let ciphertext = cipher
+            .encrypt(
+                &xnonce,
+                Payload {
+                    msg: &plaintext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| ())?;
+        Ok((nonce, ciphertext))
+    }
+
+    fn decrypt_state(
+        &self,
+        binding: &AuthorizationBinding,
+        context_id: B256,
+        row: &ReceiptRow,
+    ) -> Result<u8, ()> {
+        let nonce: [u8; RECEIPT_NONCE_LENGTH] = row.nonce.as_slice().try_into().map_err(|_| ())?;
+        let cipher = XChaCha20Poly1305::new_from_slice(&self.encryption_key[..]).map_err(|_| ())?;
+        let aad = receipt_aad(binding, context_id);
+        let xnonce = XNonce::from(nonce);
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(
+                    &xnonce,
+                    Payload {
+                        msg: &row.ciphertext,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| ())?,
+        );
+        if !plaintext.starts_with(RECEIPT_PAYLOAD_TAG)
+            || plaintext.len() != RECEIPT_PAYLOAD_TAG.len() + 1
+        {
+            return Err(());
+        }
+        Ok(plaintext[RECEIPT_PAYLOAD_TAG.len()])
+    }
+}
+
+fn receipt_aad(binding: &AuthorizationBinding, context_id: B256) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(RECEIPT_AAD_TAG.len() + 32 * 5);
+    aad.extend_from_slice(RECEIPT_AAD_TAG);
+    aad.extend_from_slice(binding.session_id().as_slice());
+    aad.extend_from_slice(binding.digest().as_slice());
+    aad.extend_from_slice(binding.policy_id().as_slice());
+    aad.extend_from_slice(binding.input_commitment_root().as_slice());
+    aad.extend_from_slice(context_id.as_slice());
+    aad
+}
+
+trait MpcPartyExecutor {
+    fn execute(
+        &self,
+        config: &MpcGateConfig,
+        binding: &AuthorizationBinding,
+        context_id: B256,
+    ) -> Result<bool, AuthorizationGateError>;
+}
+
+struct ProcessMpcPartyExecutor;
+
+impl MpcPartyExecutor for ProcessMpcPartyExecutor {
+    fn execute(
+        &self,
+        config: &MpcGateConfig,
+        _binding: &AuthorizationBinding,
+        context_id: B256,
+    ) -> Result<bool, AuthorizationGateError> {
+        let prepare_script = config.repository_root.join("mpc/scripts/prepare-policy.sh");
+        let expected_policy_id = config.approved_policy_id.to_string();
+        let prepared = Command::new("bash")
+            .arg(&prepare_script)
+            .arg(config.party_count.to_string())
+            .arg(config.requested_amount.to_string())
+            .arg(config.max_total_risk.to_string())
+            .arg(context_id.to_string())
+            .arg(expected_policy_id)
+            .env("MP_SPDZ_HOME", &config.mp_spdz_home)
+            .output()
+            .map_err(|_| AuthorizationGateError::Unavailable)?;
+        if !prepared.status.success() {
+            return Err(AuthorizationGateError::Unavailable);
+        }
+        let prepared_stdout = String::from_utf8(prepared.stdout)
+            .map_err(|_| AuthorizationGateError::IntegrityCheckFailed)?;
+        let program_name = parse_prepared_program_name(
+            &prepared_stdout,
+            context_id,
+            config.approved_policy_id,
+            config.party_count,
+            config.requested_amount,
+            config.max_total_risk,
+        )
+        .ok_or(AuthorizationGateError::IntegrityCheckFailed)?;
+
+        let run_dir = create_private_run_dir(&config.run_root, context_id, config.party_id)
+            .map_err(|_| AuthorizationGateError::Unavailable)?;
+        let input_prefix = run_dir.join("Input");
+        let output_prefix = run_dir.join("Output");
+        let input_path = run_dir.join(format!("Input-P{}-0", config.party_id));
+        write_private_input(&input_path, config.private_input)
+            .map_err(|_| AuthorizationGateError::Unavailable)?;
+
+        let stdout_path = run_dir.join("mascot.stdout");
+        let stderr_path = run_dir.join("mascot.stderr");
+        let stdout =
+            create_private_file(&stdout_path).map_err(|_| AuthorizationGateError::Unavailable)?;
+        let stderr =
+            create_private_file(&stderr_path).map_err(|_| AuthorizationGateError::Unavailable)?;
+
+        let binary = config.mp_spdz_home.join("mascot-party.x");
+        // MP-SPDZ's executable interface takes PARTY_ID and PROGRAM_NAME
+        // before the run-time options (the same order used by M6's launcher).
+        let mut command = Command::new(binary);
+        command
+            .arg(config.party_id.to_string())
+            .arg(&program_name)
+            .arg("-N")
+            .arg(config.party_count.to_string())
+            .arg("-S")
+            .arg(POLICY_SECURITY_PARAMETER.to_string())
+            .arg("-IF")
+            .arg(&input_prefix)
+            .arg("-OF")
+            .arg(&output_prefix)
+            .arg("-pn")
+            .arg(config.port_base.to_string())
+            .arg("-h")
+            .arg(&config.first_party_host);
+        if config.encrypted_transport {
+            command.arg("-e");
+        }
+        let mut child = command
+            .current_dir(&config.mp_spdz_home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .map_err(|_| AuthorizationGateError::Unavailable)?;
+
+        let status = wait_with_timeout(&mut child, config.timeout)?;
+        if !status.success() {
+            return Err(AuthorizationGateError::Unavailable);
+        }
+
+        let output_path = run_dir.join(format!("Output-P{}-0", config.party_id));
+        read_local_decision(&output_path, context_id)
+            .ok_or(AuthorizationGateError::IntegrityCheckFailed)
+    }
+}
+
+struct PrivateRunDirectory(PathBuf);
+
+impl PrivateRunDirectory {
+    fn join(&self, path: impl AsRef<Path>) -> PathBuf {
+        self.0.join(path)
+    }
+}
+
+impl Drop for PrivateRunDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_private_run_dir(
+    root: &Path,
+    context_id: B256,
+    party_id: u16,
+) -> std::io::Result<PrivateRunDirectory> {
+    fs::create_dir_all(root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    }
+    let mut random = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut random);
+    let name = format!(
+        "pbta-mpc-{}-p{}-{}",
+        context_id,
+        party_id,
+        hex_bytes(&random)
+    );
+    let path = root.join(name);
+    fs::create_dir(&path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(PrivateRunDirectory(path))
+}
+
+fn create_private_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+fn write_private_input(path: &Path, input: PrivatePolicyInput) -> std::io::Result<()> {
+    let mut file = create_private_file(path)?;
+    let line = Zeroizing::new(format!(
+        "{} {} {}\n",
+        input.capacity, input.compliant, input.risk
+    ));
+    file.write_all(line.as_bytes())?;
+    file.sync_all()
+}
+
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, AuthorizationGateError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AuthorizationGateError::Unavailable);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AuthorizationGateError::Unavailable);
+            }
+        }
+    }
+}
+
+fn parse_prepared_program_name(
+    output: &str,
+    expected_context: B256,
+    expected_policy_id: B256,
+    party_count: u16,
+    requested_amount: u64,
+    max_total_risk: u64,
+) -> Option<String> {
+    let mut policy_id = None;
+    let mut context_id = None;
+    let mut program_name = None;
+    for line in output.lines() {
+        let (key, value) = line.split_once('=')?;
+        match key {
+            "policy_id" => policy_id = Some(value.to_ascii_lowercase()),
+            "context_id" => context_id = Some(value.to_ascii_lowercase()),
+            "program_name" => program_name = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    let expected_name_prefix = "pbta_policy-";
+    let program_name = program_name?;
+    let expected_context = expected_context.to_string().to_ascii_lowercase();
+    let expected_policy_id = expected_policy_id.to_string().to_ascii_lowercase();
+    let expected_program_name =
+        format!("pbta_policy-{party_count}-{requested_amount}-{max_total_risk}-{expected_context}");
+    if !program_name.starts_with(expected_name_prefix)
+        || program_name != expected_program_name
+        || context_id.as_deref() != Some(expected_context.as_str())
+        || policy_id.as_deref() != Some(expected_policy_id.as_str())
+    {
+        return None;
+    }
+    Some(program_name)
+}
+
+fn read_local_decision(path: &Path, expected_context: B256) -> Option<bool> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_OUTPUT_BYTES {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let expected_context = expected_context.to_string().to_ascii_lowercase();
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() != 3 || parts[0] != "PBTA_MPC_RESULT_V1" || parts[1] != expected_context {
+        return None;
+    }
+    match parts[2] {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::{Address, U256};
+    use pbta_types::AuthorizationV1;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct FakeExecutor {
+        calls: Arc<AtomicUsize>,
+        decision: Result<bool, AuthorizationGateError>,
+    }
+
+    impl MpcPartyExecutor for FakeExecutor {
+        fn execute(
+            &self,
+            _config: &MpcGateConfig,
+            _binding: &AuthorizationBinding,
+            _context_id: B256,
+        ) -> Result<bool, AuthorizationGateError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.decision
+        }
+    }
+
+    fn test_config() -> MpcGateConfig {
+        MpcGateConfig {
+            repository_root: PathBuf::from("/unused"),
+            mp_spdz_home: PathBuf::from("/unused"),
+            run_root: PathBuf::from("/unused"),
+            party_id: 0,
+            party_count: 3,
+            requested_amount: 100,
+            max_total_risk: 100,
+            first_party_host: "localhost".to_string(),
+            encrypted_transport: false,
+            port_base: 28000,
+            timeout: Duration::from_secs(10),
+            approved_policy_id: B256::from([0x44; 32]),
+            expected_chain_id: U256::from(31337_u64),
+            expected_executor_contract: Address::ZERO,
+            expected_action_hash: B256::from([0x22; 32]),
+            expected_group_key_id: B256::ZERO,
+            expected_epoch: 1,
+            expected_frost_identifier: vec![1, 2, 3],
+            private_input: PrivatePolicyInput {
+                capacity: 10,
+                compliant: 1,
+                risk: 2,
+            },
+        }
+    }
+
+    fn test_authorization() -> AuthorizationV1 {
+        AuthorizationV1 {
+            protocol_version: 1,
+            chain_id: U256::from(31337_u64),
+            executor_contract: Address::ZERO,
+            group_key_id: B256::ZERO,
+            epoch: 1,
+            workflow_root: B256::from([0x11; 32]),
+            step_index: 0,
+            action_hash: B256::from([0x22; 32]),
+            policy_id: B256::from([0x44; 32]),
+            input_commitment_root: B256::from([0x55; 32]),
+            session_id: B256::from([0x66; 32]),
+            expected_state_version: 0,
+            expiry: 4_000_000_000,
+        }
+    }
+
+    fn test_directory(label: &str) -> PathBuf {
+        let mut random = [0u8; 8];
+        rand::rngs::OsRng.fill_bytes(&mut random);
+        let path = std::env::temp_dir().join(format!(
+            "pbta-mpc-{label}-{}-{}",
+            std::process::id(),
+            hex_bytes(&random),
+        ));
+        fs::create_dir(&path).expect("create private test directory");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                .expect("restrict test directory");
+        }
+        path
+    }
+
+    fn test_gate(path: &Path, executor: FakeExecutor) -> MpcLocalAuthorizationGate {
+        MpcLocalAuthorizationGate {
+            config: test_config(),
+            receipts: MpcReceiptStore::open(path, Zeroizing::new([0xA5; 32]))
+                .expect("receipt store"),
+            executor: Box::new(executor),
+        }
+    }
+
+    #[test]
+    fn accepted_receipt_is_reused_after_restart_without_rerunning_mascot() {
+        let directory = test_directory("receipt");
+        let path = directory.join("receipt.sqlite3");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let auth = test_authorization();
+        let binding = AuthorizationBinding::from_authorization(&auth);
+        {
+            let gate = test_gate(
+                &path,
+                FakeExecutor {
+                    calls: Arc::clone(&calls),
+                    decision: Ok(true),
+                },
+            );
+            gate.verify_approval(&binding, &[1, 2, 3])
+                .expect("accepted");
+            // This is the second signer-gate check in FROST round two.
+            gate.verify_approval(&binding, &[1, 2, 3])
+                .expect("cached accepted receipt");
+        }
+        // A new gate/store instance models the signer restarting between FROST rounds.
+        let reopened = test_gate(
+            &path,
+            FakeExecutor {
+                calls: Arc::clone(&calls),
+                decision: Ok(false),
+            },
+        );
+        reopened
+            .verify_approval(&binding, &[1, 2, 3])
+            .expect("durable accepted receipt");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(reopened);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn wrong_frost_identifier_fails_before_mpc_execution() {
+        let directory = test_directory("identifier");
+        let path = directory.join("receipt.sqlite3");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = test_gate(
+            &path,
+            FakeExecutor {
+                calls: Arc::clone(&calls),
+                decision: Ok(true),
+            },
+        );
+        let binding = AuthorizationBinding::from_authorization(&test_authorization());
+        assert!(matches!(
+            gate.verify_approval(&binding, &[9, 9, 9]),
+            Err(AuthorizationGateError::IntegrityCheckFailed)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(gate);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn interrupted_mpc_attempt_leaves_pending_receipt_and_cannot_be_retried() {
+        let directory = test_directory("pending");
+        let path = directory.join("receipt.sqlite3");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let auth = test_authorization();
+        let binding = AuthorizationBinding::from_authorization(&auth);
+        let gate = test_gate(
+            &path,
+            FakeExecutor {
+                calls: Arc::clone(&calls),
+                decision: Err(AuthorizationGateError::Unavailable),
+            },
+        );
+        assert!(matches!(
+            gate.verify_approval(&binding, &[1, 2, 3]),
+            Err(AuthorizationGateError::Unavailable)
+        ));
+        // An uncertain result remains PENDING and cannot launch another run.
+        assert!(matches!(
+            gate.verify_approval(&binding, &[1, 2, 3]),
+            Err(AuthorizationGateError::Unavailable)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(gate);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn denied_receipt_is_persisted_and_cannot_be_retried() {
+        let directory = test_directory("denied");
+        let path = directory.join("receipt.sqlite3");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let auth = test_authorization();
+        let binding = AuthorizationBinding::from_authorization(&auth);
+        let gate = test_gate(
+            &path,
+            FakeExecutor {
+                calls: Arc::clone(&calls),
+                decision: Ok(false),
+            },
+        );
+        assert!(matches!(
+            gate.verify_approval(&binding, &[1, 2, 3]),
+            Err(AuthorizationGateError::Denied)
+        ));
+        assert!(matches!(
+            gate.verify_approval(&binding, &[1, 2, 3]),
+            Err(AuthorizationGateError::Denied)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(gate);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn domain_action_group_or_epoch_mismatch_fails_before_mpc_execution() {
+        let directory = test_directory("auth-config");
+        let path = directory.join("receipt.sqlite3");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = test_gate(
+            &path,
+            FakeExecutor {
+                calls: Arc::clone(&calls),
+                decision: Ok(true),
+            },
+        );
+
+        let mut auth = test_authorization();
+        auth.chain_id = U256::from(1_u64);
+        assert!(matches!(
+            gate.verify_approval(&AuthorizationBinding::from_authorization(&auth), &[1, 2, 3]),
+            Err(AuthorizationGateError::IntegrityCheckFailed)
+        ));
+
+        auth = test_authorization();
+        auth.executor_contract = Address::from([0x01; 20]);
+        assert!(matches!(
+            gate.verify_approval(&AuthorizationBinding::from_authorization(&auth), &[1, 2, 3]),
+            Err(AuthorizationGateError::IntegrityCheckFailed)
+        ));
+
+        auth = test_authorization();
+        auth.action_hash = B256::from([0x23; 32]);
+        assert!(matches!(
+            gate.verify_approval(&AuthorizationBinding::from_authorization(&auth), &[1, 2, 3]),
+            Err(AuthorizationGateError::IntegrityCheckFailed)
+        ));
+
+        auth = test_authorization();
+        auth.group_key_id = B256::from([0x33; 32]);
+        assert!(matches!(
+            gate.verify_approval(&AuthorizationBinding::from_authorization(&auth), &[1, 2, 3]),
+            Err(AuthorizationGateError::IntegrityCheckFailed)
+        ));
+
+        auth = test_authorization();
+        auth.epoch = 2;
+        assert!(matches!(
+            gate.verify_approval(&AuthorizationBinding::from_authorization(&auth), &[1, 2, 3]),
+            Err(AuthorizationGateError::IntegrityCheckFailed)
+        ));
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(gate);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn unsupported_version_and_expired_authorization_fail_before_mpc() {
+        let directory = test_directory("version-expiry");
+        let path = directory.join("receipt.sqlite3");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = test_gate(
+            &path,
+            FakeExecutor {
+                calls: Arc::clone(&calls),
+                decision: Ok(true),
+            },
+        );
+
+        let mut auth = test_authorization();
+        auth.protocol_version = PBTA_PROTOCOL_VERSION + 1;
+        assert!(matches!(
+            gate.verify_approval(&AuthorizationBinding::from_authorization(&auth), &[1, 2, 3]),
+            Err(AuthorizationGateError::IntegrityCheckFailed)
+        ));
+
+        auth = test_authorization();
+        auth.expiry = 1;
+        assert!(matches!(
+            gate.verify_approval(&AuthorizationBinding::from_authorization(&auth), &[1, 2, 3]),
+            Err(AuthorizationGateError::IntegrityCheckFailed)
+        ));
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(gate);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn a_different_context_cannot_reuse_the_same_session_receipt() {
+        let directory = test_directory("binding");
+        let path = directory.join("receipt.sqlite3");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = test_gate(
+            &path,
+            FakeExecutor {
+                calls: Arc::clone(&calls),
+                decision: Ok(true),
+            },
+        );
+        let auth = test_authorization();
+        let original = AuthorizationBinding::from_authorization(&auth);
+        gate.verify_approval(&original, &[1, 2, 3])
+            .expect("first context accepted");
+        let mut changed = auth;
+        changed.input_commitment_root = B256::from([0x99; 32]);
+        let changed_binding = AuthorizationBinding::from_authorization(&changed);
+        assert!(matches!(
+            gate.verify_approval(&changed_binding, &[1, 2, 3]),
+            Err(AuthorizationGateError::IntegrityCheckFailed)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(gate);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn malformed_or_context_substituted_party_output_is_rejected() {
+        let directory = test_directory("output");
+        let path = directory.join("output");
+        let context = B256::from([0x77; 32]);
+        fs::write(
+            &path,
+            format!("PBTA_MPC_RESULT_V1 {} 1\n", B256::from([0x78; 32])),
+        )
+        .expect("write output");
+        assert_eq!(read_local_decision(&path, context), None);
+        fs::write(&path, format!("PBTA_MPC_RESULT_V1 {} 2\n", context)).expect("write output");
+        assert_eq!(read_local_decision(&path, context), None);
+        fs::write(&path, format!("PBTA_MPC_RESULT_V1 {} 1\nEXTRA\n", context))
+            .expect("write output");
+        assert_eq!(read_local_decision(&path, context), None);
+        fs::write(&path, format!("PBTA_MPC_RESULT_V1 {} 0\n", context)).expect("write output");
+        assert_eq!(read_local_decision(&path, context), Some(false));
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn receipt_context_also_binds_public_policy_parameters_and_party_mapping() {
+        let config = test_config();
+        let base = B256::from([0x88; 32]);
+        let original = derive_receipt_context_id(base, &config);
+
+        let mut changed = test_config();
+        changed.max_total_risk += 1;
+        assert_ne!(original, derive_receipt_context_id(base, &changed));
+
+        changed = test_config();
+        changed.party_id = 1;
+        assert_ne!(original, derive_receipt_context_id(base, &changed));
+
+        changed = test_config();
+        changed.expected_frost_identifier = vec![3, 2, 1];
+        assert_ne!(original, derive_receipt_context_id(base, &changed));
+
+        changed = test_config();
+        changed.private_input.risk += 1;
+        assert_ne!(original, derive_receipt_context_id(base, &changed));
+
+        changed = test_config();
+        changed.encrypted_transport = true;
+        assert_ne!(original, derive_receipt_context_id(base, &changed));
+    }
+
+    #[test]
+    fn context_binds_session_digest_policy_and_input_root() {
+        let auth = test_authorization();
+        let binding = AuthorizationBinding::from_authorization(&auth);
+        let original = derive_mpc_context_id(&binding);
+        let mut changed = auth.clone();
+        changed.session_id = B256::from([0x67; 32]);
+        assert_ne!(
+            original,
+            derive_mpc_context_id(&AuthorizationBinding::from_authorization(&changed))
+        );
+        changed = auth.clone();
+        changed.input_commitment_root = B256::from([0x56; 32]);
+        assert_ne!(
+            original,
+            derive_mpc_context_id(&AuthorizationBinding::from_authorization(&changed))
+        );
+        changed = auth.clone();
+        changed.policy_id = B256::from([0x45; 32]);
+        assert_ne!(
+            original,
+            derive_mpc_context_id(&AuthorizationBinding::from_authorization(&changed))
+        );
+    }
+}

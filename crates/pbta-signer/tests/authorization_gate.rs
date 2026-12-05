@@ -50,6 +50,7 @@ impl LocalAuthorizationGate for ExactApprovalGate {
     fn verify_approval(
         &self,
         binding: &AuthorizationBinding,
+        _signer_identifier: &[u8],
     ) -> Result<(), AuthorizationGateError> {
         if *binding == self.approved {
             Ok(())
@@ -65,6 +66,7 @@ impl LocalAuthorizationGate for RejectGate {
     fn verify_approval(
         &self,
         _binding: &AuthorizationBinding,
+        _signer_identifier: &[u8],
     ) -> Result<(), AuthorizationGateError> {
         Err(AuthorizationGateError::Denied)
     }
@@ -87,6 +89,7 @@ impl LocalAuthorizationGate for ApproveOnceGate {
     fn verify_approval(
         &self,
         _binding: &AuthorizationBinding,
+        _signer_identifier: &[u8],
     ) -> Result<(), AuthorizationGateError> {
         let calls = self.calls.get();
         self.calls.set(calls + 1);

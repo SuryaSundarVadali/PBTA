@@ -1,0 +1,125 @@
+--- a/crates/pbta-signer/src/authorization_gate.rs
++++ b/crates/pbta-signer/src/authorization_gate.rs
+@@ -2,7 +2,7 @@
+ 
+ //! Persistent signer-side authorization and FROST nonce enforcement.
+ 
+-use alloy_primitives::B256;
++use alloy_primitives::{Address, B256, U256};
+ use frost_secp256k1 as frost;
+ use pbta_types::{authorization_digest, AuthorizationV1};
+ 
+@@ -12,6 +12,13 @@
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct AuthorizationBinding {
+     digest: B256,
++    protocol_version: u16,
++    expiry: u64,
++    chain_id: U256,
++    executor_contract: Address,
++    action_hash: B256,
++    group_key_id: B256,
++    epoch: u64,
+     policy_id: B256,
+     input_commitment_root: B256,
+     session_id: B256,
+@@ -21,6 +28,13 @@
+     pub fn from_authorization(auth: &AuthorizationV1) -> Self {
+         Self {
+             digest: authorization_digest(auth),
++            protocol_version: auth.protocol_version,
++            expiry: auth.expiry,
++            chain_id: auth.chain_id,
++            executor_contract: auth.executor_contract,
++            action_hash: auth.action_hash,
++            group_key_id: auth.group_key_id,
++            epoch: auth.epoch,
+             policy_id: auth.policy_id,
+             input_commitment_root: auth.input_commitment_root,
+             session_id: auth.session_id,
+@@ -29,6 +43,34 @@
+ 
+     pub fn digest(&self) -> B256 {
+         self.digest
++    }
++
++    pub fn protocol_version(&self) -> u16 {
++        self.protocol_version
++    }
++
++    pub fn expiry(&self) -> u64 {
++        self.expiry
++    }
++
++    pub fn chain_id(&self) -> U256 {
++        self.chain_id
++    }
++
++    pub fn executor_contract(&self) -> Address {
++        self.executor_contract
++    }
++
++    pub fn action_hash(&self) -> B256 {
++        self.action_hash
++    }
++
++    pub fn group_key_id(&self) -> B256 {
++        self.group_key_id
++    }
++
++    pub fn epoch(&self) -> u64 {
++        self.epoch
+     }
+ 
+     pub fn policy_id(&self) -> B256 {
+@@ -59,6 +101,18 @@
+ pub trait LocalAuthorizationGate {
+     fn verify_approval(&self, binding: &AuthorizationBinding)
+         -> Result<(), AuthorizationGateError>;
++
++    /// Verifies that this local MPC party is mapped to the FROST participant
++    /// whose key package is about to release a share. Test/legacy gates retain
++    /// the default behavior; production MPC gates must override this method.
++    fn verify_signer_approval(
++        &self,
++        binding: &AuthorizationBinding,
++        signer_identifier: &[u8],
++    ) -> Result<(), AuthorizationGateError> {
++        let _ = signer_identifier;
++        self.verify_approval(binding)
++    }
+ }
+ 
+ /// Persistent signing-session handle.
+@@ -106,7 +160,9 @@
+ {
+     let binding = AuthorizationBinding::from_authorization(authorization);
+ 
+-    gate.verify_approval(&binding).map_err(SignerError::Gate)?;
++    let signer_identifier = key_package.identifier().serialize();
++    gate.verify_signer_approval(&binding, &signer_identifier)
++        .map_err(SignerError::Gate)?;
+ 
+     let (nonces, _) = frost::round1::commit(key_package.signing_share(), rng);
+ 
+@@ -144,7 +200,9 @@
+ {
+     let binding = AuthorizationBinding::from_authorization(authorization);
+ 
+-    gate.verify_approval(&binding).map_err(SignerError::Gate)?;
++    let signer_identifier = key_package.identifier().serialize();
++    gate.verify_signer_approval(&binding, &signer_identifier)
++        .map_err(SignerError::Gate)?;
+ 
+     let commitments = store
+         .pending_commitments(
+@@ -188,7 +246,8 @@
+     }
+ 
+     // Revalidate local authorization before consuming the nonce.
+-    gate.verify_approval(&expected_binding)
++    let signer_identifier = key_package.identifier().serialize();
++    gate.verify_signer_approval(&expected_binding, &signer_identifier)
+         .map_err(SignerError::Gate)?;
+ 
+     // The coordinator cannot substitute another message.

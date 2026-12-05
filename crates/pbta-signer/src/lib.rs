@@ -5,6 +5,7 @@
 pub mod authorization_gate;
 pub mod dkg;
 pub mod group_key;
+pub mod mpc_gate;
 mod nonce_store;
 
 pub use authorization_gate::{
@@ -22,3 +23,7 @@ pub use group_key::{
     GroupKeyRegistryError, GroupKeyStatus,
 };
 pub use nonce_store::{NonceStore, NonceStoreError};
+
+pub use mpc_gate::{
+    load_local_key_32, MpcGateConfig, MpcLocalAuthorizationGate, PrivatePolicyInput,
+};

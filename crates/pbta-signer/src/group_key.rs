@@ -285,6 +285,7 @@ impl<G: LocalAuthorizationGate + ?Sized> LocalAuthorizationGate
     fn verify_approval(
         &self,
         binding: &AuthorizationBinding,
+        signer_identifier: &[u8],
     ) -> Result<(), AuthorizationGateError> {
         if binding.chain_id() != self.chain_id
             || binding.executor_contract() != self.executor_contract
@@ -294,7 +295,7 @@ impl<G: LocalAuthorizationGate + ?Sized> LocalAuthorizationGate
             return Err(AuthorizationGateError::Denied);
         }
 
-        self.inner.verify_approval(binding)
+        self.inner.verify_approval(binding, signer_identifier)
     }
 }
 
@@ -313,6 +314,7 @@ mod tests {
         fn verify_approval(
             &self,
             _binding: &AuthorizationBinding,
+            _signer_identifier: &[u8],
         ) -> Result<(), AuthorizationGateError> {
             Ok(())
         }
@@ -518,12 +520,15 @@ mod tests {
             expiry: u64::MAX,
         };
         let binding = AuthorizationBinding::from_authorization(&authorization);
-        assert!(gate.verify_approval(&binding).is_ok());
+        assert!(gate.verify_approval(&binding, &[1, 2, 3]).is_ok());
 
         let mut wrong_group = authorization;
         wrong_group.group_key_id = B256::from([0x99; 32]);
         assert_eq!(
-            gate.verify_approval(&AuthorizationBinding::from_authorization(&wrong_group)),
+            gate.verify_approval(
+                &AuthorizationBinding::from_authorization(&wrong_group),
+                &[1, 2, 3],
+            ),
             Err(AuthorizationGateError::Denied)
         );
     }
@@ -539,33 +544,45 @@ mod tests {
 
         let authorization = authorization_for(&descriptor);
         let binding = AuthorizationBinding::from_authorization(&authorization);
-        assert!(gate.verify_approval(&binding).is_ok());
+        assert!(gate.verify_approval(&binding, &[1, 2, 3]).is_ok());
 
         let mut wrong_group = authorization.clone();
         wrong_group.group_key_id = B256::from([0x99; 32]);
         assert_eq!(
-            gate.verify_approval(&AuthorizationBinding::from_authorization(&wrong_group)),
+            gate.verify_approval(
+                &AuthorizationBinding::from_authorization(&wrong_group),
+                &[1, 2, 3],
+            ),
             Err(AuthorizationGateError::Denied)
         );
 
         let mut wrong_epoch = authorization.clone();
         wrong_epoch.epoch += 1;
         assert_eq!(
-            gate.verify_approval(&AuthorizationBinding::from_authorization(&wrong_epoch)),
+            gate.verify_approval(
+                &AuthorizationBinding::from_authorization(&wrong_epoch),
+                &[1, 2, 3],
+            ),
             Err(AuthorizationGateError::Denied)
         );
 
         let mut wrong_chain = authorization.clone();
         wrong_chain.chain_id = U256::from(1u64);
         assert_eq!(
-            gate.verify_approval(&AuthorizationBinding::from_authorization(&wrong_chain)),
+            gate.verify_approval(
+                &AuthorizationBinding::from_authorization(&wrong_chain),
+                &[1, 2, 3],
+            ),
             Err(AuthorizationGateError::Denied)
         );
 
         let mut wrong_executor = authorization;
         wrong_executor.executor_contract = Address::from([0x22; 20]);
         assert_eq!(
-            gate.verify_approval(&AuthorizationBinding::from_authorization(&wrong_executor)),
+            gate.verify_approval(
+                &AuthorizationBinding::from_authorization(&wrong_executor),
+                &[1, 2, 3],
+            ),
             Err(AuthorizationGateError::Denied)
         );
     }

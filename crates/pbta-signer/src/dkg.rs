@@ -1147,6 +1147,7 @@ mod tests {
             fn verify_approval(
                 &self,
                 _binding: &crate::authorization_gate::AuthorizationBinding,
+                _signer_identifier: &[u8],
             ) -> Result<(), crate::authorization_gate::AuthorizationGateError> {
                 Ok(())
             }

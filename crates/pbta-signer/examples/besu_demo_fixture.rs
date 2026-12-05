@@ -16,9 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloy_primitives::{keccak256, Address, B256, U256};
 use frost_secp256k1 as frost;
-use pbta_signer::{
-    DkgContext, DkgRound1State, DkgRound2Envelope,
-};
+use pbta_signer::{DkgContext, DkgRound1State, DkgRound2Envelope};
 use pbta_types::{authorization_digest, AuthorizationV1};
 
 const DEMO_PAIRWISE_KEY_TAG: &[u8] = b"PBTA-BESU-LOCAL-TEST-ONLY-PAIRWISE-v1\0";
@@ -105,7 +103,11 @@ fn run_dkg(
     Box<dyn Error>,
 > {
     let participant_ids: Vec<frost::Identifier> = (1u16..=3)
-        .map(|value| value.try_into().expect("valid local DKG participant identifier"))
+        .map(|value| {
+            value
+                .try_into()
+                .expect("valid local DKG participant identifier")
+        })
         .collect();
 
     let mut ceremony_preimage = Vec::with_capacity(CEREMONY_TAG.len() + 52);
@@ -134,8 +136,7 @@ fn run_dkg(
     // DKG round one: each participant creates a secret local state and a
     // public package. The demo collects all public packages in one process.
     for participant in &participant_ids {
-        let (state, broadcast) =
-            DkgRound1State::start(context.clone(), *participant, &mut rng)?;
+        let (state, broadcast) = DkgRound1State::start(context.clone(), *participant, &mut rng)?;
         round1_states.insert(*participant, state);
         broadcasts.insert(*participant, broadcast);
     }
@@ -152,10 +153,7 @@ fn run_dkg(
         let mut pairwise_keys = BTreeMap::new();
         for peer in &participant_ids {
             if peer != participant {
-                pairwise_keys.insert(
-                    *peer,
-                    pairwise_test_key(context_hash, *participant, *peer),
-                );
+                pairwise_keys.insert(*peer, pairwise_test_key(context_hash, *participant, *peer));
             }
         }
 
@@ -180,10 +178,7 @@ fn run_dkg(
         let mut pairwise_keys = BTreeMap::new();
         for peer in &participant_ids {
             if peer != participant {
-                pairwise_keys.insert(
-                    *peer,
-                    pairwise_test_key(context_hash, *participant, *peer),
-                );
+                pairwise_keys.insert(*peer, pairwise_test_key(context_hash, *participant, *peer));
             }
         }
 
@@ -217,7 +212,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
     let chain_id = args
         .next()
-        .ok_or("usage: besu_demo_fixture <chain-id> <executor-address> <target-address> <output-json>")?
+        .ok_or(
+            "usage: besu_demo_fixture <chain-id> <executor-address> <target-address> <output-json>",
+        )?
         .parse::<u64>()?;
     let executor = Address::from_str(&args.next().ok_or("missing executor address")?)?;
     let target = Address::from_str(&args.next().ok_or("missing target address")?)?;
@@ -277,26 +274,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         commitments.insert(*participant, signing_commitments);
     }
 
-    let signing_package =
-        frost::SigningPackage::new(commitments, digest.as_slice());
+    let signing_package = frost::SigningPackage::new(commitments, digest.as_slice());
     let mut signature_shares = BTreeMap::new();
 
     for participant in signing_participants {
         let output = outputs.get(participant).ok_or("missing signer output")?;
         let signer_nonces = nonces.get(participant).ok_or("missing signer nonces")?;
-        let share = frost::round2::sign(
-            &signing_package,
-            signer_nonces,
-            &output.key_package,
-        )?;
+        let share = frost::round2::sign(&signing_package, signer_nonces, &output.key_package)?;
         signature_shares.insert(*participant, share);
     }
 
-    let signature = frost::aggregate(
-        &signing_package,
-        &signature_shares,
-        public_key_package,
-    )?;
+    let signature = frost::aggregate(&signing_package, &signature_shares, public_key_package)?;
     public_key_package
         .verifying_key()
         .verify(digest.as_slice(), &signature)?;
@@ -384,7 +372,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("DKG ceremony: {}", hex(descriptor.ceremony_id.as_slice()));
     println!("Group key ID: {}", hex(descriptor.group_key_id.as_slice()));
     println!("Roster hash: {}", hex(descriptor.roster_hash.as_slice()));
-    println!("Transcript hash: {}", hex(descriptor.transcript_hash.as_slice()));
+    println!(
+        "Transcript hash: {}",
+        hex(descriptor.transcript_hash.as_slice())
+    );
     println!("Authorization digest: {}", hex(digest.as_slice()));
     println!("FROST signature: {}", hex(&signature_bytes));
     println!("Fixture written: {output_path}");

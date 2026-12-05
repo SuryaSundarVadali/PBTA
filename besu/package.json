@@ -11,7 +11,8 @@
     "besu:down": "./scripts/stop.sh",
     "besu:status": "./scripts/status.sh",
     "besu:reset": "./scripts/reset.sh",
-    "besu:e2e": "node ./scripts/deploy-and-test.mjs"
+    "besu:e2e": "node ./scripts/deploy-and-test.mjs",
+    "besu:mpc:e2e": "node ./scripts/deploy-and-test-mpc.mjs"
   },
   "dependencies": {
     "ethers": "6.15.0"

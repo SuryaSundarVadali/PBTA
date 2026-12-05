@@ -5,6 +5,57 @@ import {Test} from "forge-std/Test.sol";
 import {PBTAExecutor} from "../src/PBTAExecutor.sol";
 import {PBTAWorkflow} from "../src/PBTAWorkflow.sol";
 
+/// @dev Test target that records calls and can attempt a nested executor call.
+contract PBTAExecutionProbe {
+    uint256 public calls;
+    address public lastCaller;
+    uint256 public totalValue;
+    bytes4 public lastSelector;
+    address private reentryExecutor;
+    bytes private reentryPayload;
+    bool public reentrySucceeded;
+    bytes4 public reentryErrorSelector;
+
+    receive() external payable {
+        calls += 1;
+        lastCaller = msg.sender;
+        totalValue += msg.value;
+        lastSelector = msg.sig;
+    }
+
+    function configureReentry(address executor_, bytes calldata payload) external {
+        reentryExecutor = executor_;
+        reentryPayload = payload;
+    }
+
+    fallback() external payable {
+        calls += 1;
+        lastCaller = msg.sender;
+        totalValue += msg.value;
+        lastSelector = msg.sig;
+
+        if (reentryExecutor != address(0)) {
+            (bool success, bytes memory result) = reentryExecutor.call(reentryPayload);
+            reentrySucceeded = success;
+
+            if (!success && result.length >= 4) {
+                bytes4 selector;
+                assembly ("memory-safe") {
+                    selector := mload(add(result, 32))
+                }
+                reentryErrorSelector = selector;
+            }
+        }
+    }
+}
+
+/// @dev Test target that always reverts, allowing rollback assertions.
+contract PBTARevertingExecutionProbe {
+    fallback() external payable {
+        revert("PBTA action rejected");
+    }
+}
+
 /// @dev Test-only wrapper exposing the internal FROST verifier.
 contract PBTAExecutorFrostHarness is PBTAExecutor {
     constructor(
@@ -44,10 +95,12 @@ contract PBTAExecutorTest is Test {
     bytes32 internal constant FROST_VECTOR_MESSAGE = 0x6c7a19f6aae17deaccd4e8a59f494f25f605b90b6c11384096118485b692e15b;
 
     bytes32 internal constant GROUP_KEY_ID = keccak256("PBTA test group configuration");
+    bytes32 internal constant NEXT_CEREMONY_ID = keccak256("PBTA test DKG ceremony epoch 2");
+    bytes32 internal constant NEXT_TRANSCRIPT_HASH = keccak256("PBTA test DKG transcript epoch 2");
 
     uint64 internal constant EPOCH = 1;
 
-    address internal constant TARGET = address(0xBEEF);
+    address payable internal constant TARGET = payable(address(0xBEEF));
 
     bytes4 internal constant SELECTOR = bytes4(keccak256("transfer(address,uint256)"));
 
@@ -79,6 +132,321 @@ contract PBTAExecutorTest is Test {
         assertEq(executor.groupPublicKeyY(), GENERATOR_Y);
 
         assertEq(executor.deploymentChainId(), block.chainid);
+    }
+
+    // -----------------------------------------------------
+    // Stage 4.4: Group-Key Lifecycle and Governance
+    // -----------------------------------------------------
+
+    function _testParticipantIds() internal pure returns (bytes32[] memory participantIds) {
+        participantIds = new bytes32[](3);
+        participantIds[0] = bytes32(uint256(1));
+        participantIds[1] = bytes32(uint256(2));
+        participantIds[2] = bytes32(uint256(3));
+    }
+
+    function _oversizedParticipantIds() internal pure returns (bytes32[] memory participantIds) {
+        participantIds = new bytes32[](256);
+        for (uint256 i = 0; i < participantIds.length; ++i) {
+            participantIds[i] = bytes32(i + 1);
+        }
+    }
+
+    function _activateNextGroupKey(PBTAExecutor executor) internal returns (bytes32) {
+        return executor.activateGroupKey(
+            NEXT_CEREMONY_ID,
+            GROUP_KEY_ID,
+            EPOCH + 1,
+            2,
+            _testParticipantIds(),
+            NEXT_TRANSCRIPT_HASH,
+            GENERATOR_X,
+            GENERATOR_Y
+        );
+    }
+
+    function testConstructorSetsGroupAdminAndBootstrapRecord() public {
+        PBTAExecutor executor = _deployDefault();
+
+        assertEq(executor.owner(), address(this));
+        assertEq(executor.pendingOwner(), address(0));
+
+        (
+            uint64 recordEpoch,
+            uint256 recordX,
+            uint256 recordY,
+            uint16 threshold,
+            uint16 participantCount,
+            bytes32 rosterHash,
+            bytes32 transcriptHash,
+            uint64 activatedAt,
+            uint64 retiredAt,
+            bool known
+        ) = executor.groupKeyRecords(GROUP_KEY_ID);
+
+        assertEq(recordEpoch, EPOCH);
+        assertEq(recordX, GENERATOR_X);
+        assertEq(recordY, GENERATOR_Y);
+        assertEq(threshold, 0); // Bootstrap metadata may predate this registry.
+        assertEq(participantCount, 0);
+        assertEq(rosterHash, bytes32(0));
+        assertEq(transcriptHash, bytes32(0));
+        assertGt(activatedAt, 0);
+        assertEq(retiredAt, 0);
+        assertTrue(known);
+    }
+
+    function testRosterHashMatchesRustKnownAnswerVector() public {
+        PBTAExecutor executor = _deployDefault();
+        bytes32[] memory participantIds = new bytes32[](3);
+        participantIds[0] = bytes32(uint256(1));
+        participantIds[1] = bytes32(uint256(2));
+        participantIds[2] = bytes32(uint256(3));
+
+        assertEq(
+            executor.computeRosterHash(participantIds),
+            0xc71cb8ec36293f5de9b41e0a9e6b8c38521eecf379c43565d02d55a64d0b0182
+        );
+    }
+
+    function testRosterHashRejectsUnsortedIdentifiers() public {
+        PBTAExecutor executor = _deployDefault();
+        bytes32[] memory participantIds = new bytes32[](3);
+        participantIds[0] = bytes32(uint256(2));
+        participantIds[1] = bytes32(uint256(1));
+        participantIds[2] = bytes32(uint256(3));
+
+        vm.expectRevert(PBTAExecutor.InvalidGroupKeyMetadata.selector);
+        executor.computeRosterHash(participantIds);
+    }
+
+    function testGroupKeyIdMatchesCanonicalRustEncoding() public {
+        PBTAExecutor executor = _deployDefault();
+        bytes32[] memory participantIds = _testParticipantIds();
+        bytes32 rosterHash = executor.computeRosterHash(participantIds);
+        uint16 participantCount = uint16(participantIds.length);
+
+        bytes32 actual = executor.computeGroupKeyId(
+            NEXT_CEREMONY_ID,
+            GROUP_KEY_ID,
+            EPOCH + 1,
+            2,
+            participantCount,
+            rosterHash,
+            NEXT_TRANSCRIPT_HASH,
+            GENERATOR_X,
+            GENERATOR_Y
+        );
+
+        bytes32 expected = keccak256(
+            bytes.concat(
+                bytes("PBTA-FROST-GROUP-v1"),
+                abi.encode(
+                    block.chainid,
+                    address(executor),
+                    NEXT_CEREMONY_ID,
+                    GROUP_KEY_ID,
+                    EPOCH + 1,
+                    uint16(2),
+                    participantCount,
+                    rosterHash,
+                    NEXT_TRANSCRIPT_HASH,
+                    GENERATOR_X,
+                    GENERATOR_Y
+                )
+            )
+        );
+        assertEq(actual, expected);
+    }
+
+    function testGroupKeyIdMatchesRustKnownAnswerVector() public {
+        PBTAExecutor executor = _deployDefault();
+        bytes32[] memory participantIds = new bytes32[](3);
+        participantIds[0] = bytes32(uint256(1));
+        participantIds[1] = bytes32(uint256(2));
+        participantIds[2] = bytes32(uint256(3));
+        bytes32 rosterHash = executor.computeRosterHash(participantIds);
+
+        bytes32 actual = executor.computeGroupKeyIdForContext(
+            31337,
+            address(0x1111111111111111111111111111111111111111),
+            0x2222222222222222222222222222222222222222222222222222222222222222,
+            0x1111111111111111111111111111111111111111111111111111111111111111,
+            2,
+            2,
+            3,
+            rosterHash,
+            0x5555555555555555555555555555555555555555555555555555555555555555,
+            GENERATOR_X,
+            GENERATOR_Y
+        );
+
+        assertEq(actual, 0x2bc52b4f0b6c48bc9e605dba25a368507287c5ffb9eb2d26375dae11967601e0);
+    }
+
+    function testActivatesNextEpochAndRetiresPreviousGroupKey() public {
+        PBTAExecutor executor = _deployDefault();
+        bytes32 nextGroupKeyId = _activateNextGroupKey(executor);
+
+        assertTrue(nextGroupKeyId != bytes32(0));
+        assertEq(executor.activeGroupKeyId(), nextGroupKeyId);
+        assertEq(executor.activeEpoch(), EPOCH + 1);
+        assertEq(executor.groupPublicKeyX(), GENERATOR_X);
+        assertEq(executor.groupPublicKeyY(), GENERATOR_Y);
+
+        (uint64 oldEpoch,,,,,,,, uint64 retiredAt, bool oldKnown) = executor.groupKeyRecords(GROUP_KEY_ID);
+        assertEq(oldEpoch, EPOCH);
+        assertGt(retiredAt, 0);
+        assertTrue(oldKnown);
+
+        (uint64 newEpoch,,,,,,,, uint64 newRetiredAt, bool newKnown) = executor.groupKeyRecords(nextGroupKeyId);
+        assertEq(newEpoch, EPOCH + 1);
+        assertEq(newRetiredAt, 0);
+        assertTrue(newKnown);
+        assertTrue(executor.usedDkgCeremonies(NEXT_CEREMONY_ID));
+    }
+
+    function testRejectsUnauthorizedGroupKeyActivation() public {
+        PBTAExecutor executor = _deployDefault();
+        vm.expectRevert(PBTAExecutor.UnauthorizedGroupAdmin.selector);
+        vm.prank(address(0xBAD));
+        _activateNextGroupKey(executor);
+    }
+
+    function testRejectsWrongPreviousGroupKey() public {
+        PBTAExecutor executor = _deployDefault();
+        vm.expectRevert(
+            abi.encodeWithSelector(PBTAExecutor.PreviousGroupKeyMismatch.selector, GROUP_KEY_ID, bytes32(uint256(123)))
+        );
+        executor.activateGroupKey(
+            NEXT_CEREMONY_ID,
+            bytes32(uint256(123)),
+            EPOCH + 1,
+            2,
+            _testParticipantIds(),
+            NEXT_TRANSCRIPT_HASH,
+            GENERATOR_X,
+            GENERATOR_Y
+        );
+    }
+
+    function testRejectsSkippedGroupKeyEpoch() public {
+        PBTAExecutor executor = _deployDefault();
+        vm.expectRevert(abi.encodeWithSelector(PBTAExecutor.InvalidEpochTransition.selector, EPOCH, EPOCH + 2));
+        executor.activateGroupKey(
+            NEXT_CEREMONY_ID,
+            GROUP_KEY_ID,
+            EPOCH + 2,
+            2,
+            _testParticipantIds(),
+            NEXT_TRANSCRIPT_HASH,
+            GENERATOR_X,
+            GENERATOR_Y
+        );
+    }
+
+    function testRejectsInvalidGroupThresholdMetadata() public {
+        PBTAExecutor executor = _deployDefault();
+        vm.expectRevert(PBTAExecutor.InvalidGroupKeyMetadata.selector);
+        executor.activateGroupKey(
+            NEXT_CEREMONY_ID,
+            GROUP_KEY_ID,
+            EPOCH + 1,
+            1,
+            _testParticipantIds(),
+            NEXT_TRANSCRIPT_HASH,
+            GENERATOR_X,
+            GENERATOR_Y
+        );
+    }
+
+    function testRejectsParticipantCountAboveDkgLimit() public {
+        PBTAExecutor executor = _deployDefault();
+        vm.expectRevert(PBTAExecutor.InvalidGroupKeyMetadata.selector);
+        executor.activateGroupKey(
+            NEXT_CEREMONY_ID,
+            GROUP_KEY_ID,
+            EPOCH + 1,
+            2,
+            _oversizedParticipantIds(),
+            NEXT_TRANSCRIPT_HASH,
+            GENERATOR_X,
+            GENERATOR_Y
+        );
+    }
+
+    function testRejectsInvalidRotatedGroupPublicKey() public {
+        PBTAExecutor executor = _deployDefault();
+        vm.expectRevert(PBTAExecutor.InvalidGroupPublicKey.selector);
+        executor.activateGroupKey(
+            NEXT_CEREMONY_ID, GROUP_KEY_ID, EPOCH + 1, 2, _testParticipantIds(), NEXT_TRANSCRIPT_HASH, 1, 1
+        );
+    }
+
+    function testRejectsZeroDkgCeremonyMetadata() public {
+        PBTAExecutor executor = _deployDefault();
+        vm.expectRevert(PBTAExecutor.InvalidGroupKeyMetadata.selector);
+        executor.activateGroupKey(
+            bytes32(0),
+            GROUP_KEY_ID,
+            EPOCH + 1,
+            2,
+            _testParticipantIds(),
+            NEXT_TRANSCRIPT_HASH,
+            GENERATOR_X,
+            GENERATOR_Y
+        );
+    }
+
+    function testRejectsReusingDkgCeremonyIdentifier() public {
+        PBTAExecutor executor = _deployDefault();
+        bytes32 nextGroupKeyId = _activateNextGroupKey(executor);
+
+        vm.expectRevert(abi.encodeWithSelector(PBTAExecutor.DkgCeremonyAlreadyUsed.selector, NEXT_CEREMONY_ID));
+        executor.activateGroupKey(
+            NEXT_CEREMONY_ID,
+            nextGroupKeyId,
+            EPOCH + 2,
+            2,
+            _testParticipantIds(),
+            NEXT_TRANSCRIPT_HASH,
+            GENERATOR_X,
+            GENERATOR_Y
+        );
+    }
+
+    function testOwnershipTransferRequiresAcceptance() public {
+        PBTAExecutor executor = _deployDefault();
+        address nextOwner = address(0xA11CE);
+
+        executor.transferOwnership(nextOwner);
+        assertEq(executor.owner(), address(this));
+        assertEq(executor.pendingOwner(), nextOwner);
+
+        vm.prank(nextOwner);
+        executor.acceptOwnership();
+
+        assertEq(executor.owner(), nextOwner);
+        assertEq(executor.pendingOwner(), address(0));
+
+        vm.expectRevert(PBTAExecutor.UnauthorizedGroupAdmin.selector);
+        _activateNextGroupKey(executor);
+    }
+
+    function testOldAuthorizationIsRejectedAfterGroupRotation() public {
+        PBTAExecutor executor = _deployDefault();
+        (
+            PBTAExecutor.AuthorizationV1 memory auth,
+            PBTAExecutor.Action memory action,
+            bytes32 workflowInstanceId,
+            uint32 stepCount,
+            bytes32[] memory proof
+        ) = _makeValidRequest(executor);
+
+        _activateNextGroupKey(executor);
+
+        vm.expectRevert(PBTAExecutor.InactiveGroupKey.selector);
+        executor.validateAuthorization(auth, action, workflowInstanceId, stepCount, proof);
     }
 
     // -----------------------------------------------------
@@ -796,5 +1164,184 @@ contract PBTAExecutorTest is Test {
         executor.validateAuthorizationWithSignature(
             auth, action, workflowInstanceId, stepCount, proof, _endToEndFrostSignature()
         );
+    }
+
+    // -----------------------------------------------------
+    // Stage 5: Stateful, Replay-Safe Action Execution
+    // -----------------------------------------------------
+
+    function _deployExecutionFixtureExecutor() internal returns (PBTAExecutor executor) {
+        uint256 nonce = vm.getNonce(address(this));
+        address predictedAddress = vm.computeCreateAddress(address(this), nonce);
+        executor = _deployEndToEndFrostExecutor();
+        assertEq(address(executor), predictedAddress, "Unexpected executor deployment address");
+    }
+
+    function testExecuteValidAuthorizationAndAdvancesWorkflow() public {
+        vm.etch(TARGET, type(PBTAExecutionProbe).runtimeCode);
+        PBTAExecutor executor = _deployExecutionFixtureExecutor();
+
+        (
+            PBTAExecutor.AuthorizationV1 memory auth,
+            PBTAExecutor.Action memory action,
+            bytes32 workflowInstanceId,
+            uint32 stepCount,
+            bytes32[] memory proof
+        ) = _makeValidRequest(executor);
+
+        bytes32 expectedDigest = executor.validateAuthorization(auth, action, workflowInstanceId, stepCount, proof);
+        assertEq(expectedDigest, END_TO_END_FROST_DIGEST);
+
+        bytes32 executedDigest = executor.executeAuthorization(
+            auth, action, workflowInstanceId, stepCount, proof, _endToEndFrostSignature()
+        );
+
+        assertEq(executedDigest, expectedDigest);
+        assertTrue(executor.executedAuthorization(expectedDigest));
+        assertTrue(executor.executedWorkflowStep(auth.workflowRoot, 0));
+
+        (uint32 storedStepCount, uint32 nextStepIndex, uint64 stateVersion, bool initialized) =
+            executor.workflowStates(auth.workflowRoot);
+        assertEq(storedStepCount, 1);
+        assertEq(nextStepIndex, 1);
+        assertEq(stateVersion, 1);
+        assertTrue(initialized);
+
+        PBTAExecutionProbe probe = PBTAExecutionProbe(TARGET);
+        assertEq(probe.calls(), 1);
+        assertEq(probe.lastSelector(), SELECTOR);
+        assertEq(probe.lastCaller(), address(executor));
+        assertEq(probe.totalValue(), 0);
+        assertEq(probe.lastSelector(), SELECTOR, "executor must forward authorized calldata");
+    }
+
+    function testAuthorizationCannotExecuteTwice() public {
+        vm.etch(TARGET, type(PBTAExecutionProbe).runtimeCode);
+        PBTAExecutor executor = _deployExecutionFixtureExecutor();
+
+        (
+            PBTAExecutor.AuthorizationV1 memory auth,
+            PBTAExecutor.Action memory action,
+            bytes32 workflowInstanceId,
+            uint32 stepCount,
+            bytes32[] memory proof
+        ) = _makeValidRequest(executor);
+
+        bytes32 digest = executor.executeAuthorization(
+            auth, action, workflowInstanceId, stepCount, proof, _endToEndFrostSignature()
+        );
+
+        assertTrue(executor.executedAuthorization(digest));
+        assertTrue(executor.executedWorkflowStep(auth.workflowRoot, auth.stepIndex));
+
+        // The sequential-state check rejects this old step before another call.
+        vm.expectRevert(abi.encodeWithSelector(PBTAExecutor.UnexpectedWorkflowStep.selector, uint32(1), uint32(0)));
+        executor.executeAuthorization(auth, action, workflowInstanceId, stepCount, proof, _endToEndFrostSignature());
+
+        assertEq(PBTAExecutionProbe(TARGET).calls(), 1);
+    }
+
+    function testTargetRevertRollsBackReplayAndWorkflowState() public {
+        vm.etch(TARGET, type(PBTARevertingExecutionProbe).runtimeCode);
+        PBTAExecutor executor = _deployExecutionFixtureExecutor();
+
+        (
+            PBTAExecutor.AuthorizationV1 memory auth,
+            PBTAExecutor.Action memory action,
+            bytes32 workflowInstanceId,
+            uint32 stepCount,
+            bytes32[] memory proof
+        ) = _makeValidRequest(executor);
+
+        bytes32 digest = _expectedDigest(auth);
+        vm.expectRevert(abi.encodeWithSelector(PBTAExecutor.ActionExecutionFailed.selector, digest, uint256(100)));
+        executor.executeAuthorization(auth, action, workflowInstanceId, stepCount, proof, _endToEndFrostSignature());
+
+        assertFalse(executor.executedAuthorization(digest));
+        assertFalse(executor.executedWorkflowStep(auth.workflowRoot, auth.stepIndex));
+
+        (uint32 stepCountAfter, uint32 nextStepAfter, uint64 versionAfter, bool initializedAfter) =
+            executor.workflowStates(auth.workflowRoot);
+        assertEq(stepCountAfter, 0);
+        assertEq(nextStepAfter, 0);
+        assertEq(versionAfter, 0);
+        assertFalse(initializedAfter);
+    }
+
+    function testIncorrectMsgValueDoesNotConsumeAuthorization() public {
+        vm.etch(TARGET, type(PBTAExecutionProbe).runtimeCode);
+        PBTAExecutor executor = _deployExecutionFixtureExecutor();
+
+        (
+            PBTAExecutor.AuthorizationV1 memory auth,
+            PBTAExecutor.Action memory action,
+            bytes32 workflowInstanceId,
+            uint32 stepCount,
+            bytes32[] memory proof
+        ) = _makeValidRequest(executor);
+
+        vm.deal(address(this), 1 ether);
+        vm.expectRevert(abi.encodeWithSelector(PBTAExecutor.IncorrectExecutionValue.selector, action.value, 1));
+        executor.executeAuthorization{value: 1}(
+            auth, action, workflowInstanceId, stepCount, proof, _endToEndFrostSignature()
+        );
+
+        bytes32 digest = _expectedDigest(auth);
+        assertFalse(executor.executedAuthorization(digest));
+        assertEq(PBTAExecutionProbe(TARGET).calls(), 0);
+    }
+
+    function testInvalidFrostSignatureDoesNotConsumeAuthorization() public {
+        vm.etch(TARGET, type(PBTAExecutionProbe).runtimeCode);
+        PBTAExecutor executor = _deployExecutionFixtureExecutor();
+
+        (
+            PBTAExecutor.AuthorizationV1 memory auth,
+            PBTAExecutor.Action memory action,
+            bytes32 workflowInstanceId,
+            uint32 stepCount,
+            bytes32[] memory proof
+        ) = _makeValidRequest(executor);
+
+        bytes memory modifiedSignature = _endToEndFrostSignature();
+        modifiedSignature[64] = bytes1(uint8(modifiedSignature[64]) ^ 1);
+
+        vm.expectRevert(PBTAExecutor.InvalidFrostSignature.selector);
+        executor.executeAuthorization(auth, action, workflowInstanceId, stepCount, proof, modifiedSignature);
+
+        assertFalse(executor.executedAuthorization(_expectedDigest(auth)));
+        assertEq(PBTAExecutionProbe(TARGET).calls(), 0);
+    }
+
+    function testExecutionTargetCannotReenterExecutor() public {
+        vm.etch(TARGET, type(PBTAExecutionProbe).runtimeCode);
+        PBTAExecutor executor = _deployExecutionFixtureExecutor();
+
+        (
+            PBTAExecutor.AuthorizationV1 memory auth,
+            PBTAExecutor.Action memory action,
+            bytes32 workflowInstanceId,
+            uint32 stepCount,
+            bytes32[] memory proof
+        ) = _makeValidRequest(executor);
+
+        bytes memory nestedExecution = abi.encodeWithSelector(
+            PBTAExecutor.executeAuthorization.selector,
+            auth,
+            action,
+            workflowInstanceId,
+            stepCount,
+            proof,
+            _endToEndFrostSignature()
+        );
+        PBTAExecutionProbe(TARGET).configureReentry(address(executor), nestedExecution);
+
+        executor.executeAuthorization(auth, action, workflowInstanceId, stepCount, proof, _endToEndFrostSignature());
+
+        PBTAExecutionProbe probe = PBTAExecutionProbe(TARGET);
+        assertEq(probe.calls(), 1);
+        assertFalse(probe.reentrySucceeded());
+        assertEq(probe.reentryErrorSelector(), PBTAExecutor.ReentrantExecution.selector);
+        assertTrue(executor.executedAuthorization(_expectedDigest(auth)));
     }
 }

@@ -5,11 +5,12 @@ import {PBTAWorkflow} from "./PBTAWorkflow.sol";
 import {FROSTVerifier} from "./FROSTVerifier.sol";
 
 /// @title PBTAExecutor
-/// @notice PBTA deployment configuration, workflow state,
-///         replay protection and authorization validation.
+/// @notice PBTA deployment configuration, authorization validation,
+///         replay-safe workflow execution and FROST signature verification.
 ///
-/// @dev Stage 2 adds a read-only validation pipeline.
-///      It does not execute external actions or consume authorizations.
+/// @dev Validation remains read-only. Stage 5 adds a separate atomic
+///      execution entry point that consumes an authorization and advances
+///      workflow state before calling the allowlisted action target.
 contract PBTAExecutor {
     // -----------------------------------------------------
     // secp256k1 Parameters
@@ -125,6 +126,12 @@ contract PBTAExecutor {
     mapping(address => mapping(bytes4 => bool)) public allowedActions;
 
     // -----------------------------------------------------
+    // Stateful Execution Guard
+    // -----------------------------------------------------
+
+    bool private _executionEntered;
+
+    // -----------------------------------------------------
     // Errors
     // -----------------------------------------------------
 
@@ -167,6 +174,11 @@ contract PBTAExecutor {
     error InvalidFrostCommitmentPoint();
     error InvalidFrostSignature();
 
+    error IncorrectExecutionValue(uint256 expected, uint256 provided);
+    error WorkflowStateVersionOverflow();
+    error ReentrantExecution();
+    error ActionExecutionFailed(bytes32 authorizationDigest, uint256 returnDataSize);
+
     // -----------------------------------------------------
     // Events
     // -----------------------------------------------------
@@ -187,6 +199,16 @@ contract PBTAExecutor {
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
     event AllowedActionConfigured(address indexed target, bytes4 indexed selector);
+    event AuthorizationExecuted(
+        bytes32 indexed authorizationDigest,
+        bytes32 indexed workflowRoot,
+        uint32 indexed stepIndex,
+        address target,
+        uint256 value
+    );
+    event WorkflowStateAdvanced(
+        bytes32 indexed workflowRoot, uint32 nextStepIndex, uint64 stateVersion, bool completed
+    );
 
     // -----------------------------------------------------
     // Constructor
@@ -265,6 +287,16 @@ contract PBTAExecutor {
             revert UnauthorizedGroupAdmin();
         }
         _;
+    }
+
+    /// @dev Prevents an action target from recursively entering execution.
+    modifier nonReentrantExecution() {
+        if (_executionEntered) {
+            revert ReentrantExecution();
+        }
+        _executionEntered = true;
+        _;
+        _executionEntered = false;
     }
 
     /// @notice Starts a two-step ownership transfer to a governance account.
@@ -522,6 +554,95 @@ contract PBTAExecutor {
         if (!_verifyFrostSignature(authorizationDigest, signature)) {
             revert InvalidFrostSignature();
         }
+    }
+
+    // -----------------------------------------------------
+    // Stage 5: Atomic Authorization and Workflow Execution
+    // -----------------------------------------------------
+
+    /// @notice Verifies, consumes and executes one authorized workflow action.
+    /// @dev The caller must provide exactly action.value in msg.value. State
+    ///      and replay markers are written before the external call; if the
+    ///      target reverts, EVM transaction atomicity rolls all writes back.
+    ///      Return data is deliberately not copied into memory.
+    function executeAuthorization(
+        AuthorizationV1 calldata auth,
+        Action calldata action,
+        bytes32 workflowInstanceId,
+        uint32 stepCount,
+        bytes32[] calldata workflowProof,
+        bytes calldata signature
+    ) external payable nonReentrantExecution returns (bytes32 authorizationDigest) {
+        // 1. Run exactly the same canonical checks as the read-only path.
+        authorizationDigest = _validateAuthorization(auth, action, workflowInstanceId, stepCount, workflowProof);
+
+        // 2. Verify the threshold signature over the exact canonical digest.
+        if (!_verifyFrostSignature(authorizationDigest, signature)) {
+            revert InvalidFrostSignature();
+        }
+
+        // 3. Do not allow the executor's existing balance to subsidize actions.
+        if (msg.value != action.value) {
+            revert IncorrectExecutionValue(action.value, msg.value);
+        }
+
+        // 4. Consume authorization and advance workflow state before interaction.
+        _consumeAuthorization(auth, stepCount, authorizationDigest);
+
+        // 5. Invoke the allowlisted target without copying arbitrary returndata.
+        bool success;
+        uint256 returnDataSize;
+        address target = action.target;
+        uint256 value = action.value;
+        // CALL reads its input from memory, not calldata. Copy the action's
+        // calldata before entering assembly so the target receives the exact
+        // bytes whose hash was authorized above.
+        bytes memory callData = action.data;
+        assembly ("memory-safe") {
+            // Memory bytes layout:
+            // [32-byte length][actual byte data]
+            let inputPtr := add(callData, 0x20)
+            let inputLen := mload(callData)
+
+            success := call(gas(), target, value, inputPtr, inputLen, 0, 0)
+
+            returnDataSize := returndatasize()
+        }
+
+        if (!success) {
+            // Reverting here atomically rolls back the replay markers and state update.
+            revert ActionExecutionFailed(authorizationDigest, returnDataSize);
+        }
+
+        WorkflowState storage state = workflowStates[auth.workflowRoot];
+        emit AuthorizationExecuted(authorizationDigest, auth.workflowRoot, auth.stepIndex, target, value);
+        emit WorkflowStateAdvanced(
+            auth.workflowRoot, state.nextStepIndex, state.stateVersion, state.nextStepIndex == state.stepCount
+        );
+    }
+
+    /// @dev Irreversibly marks this authorization and workflow step as consumed
+    ///      in the current transaction and advances the expected state version.
+    function _consumeAuthorization(AuthorizationV1 calldata auth, uint32 stepCount, bytes32 authorizationDigest)
+        private
+    {
+        WorkflowState storage state = workflowStates[auth.workflowRoot];
+
+        if (state.stateVersion == type(uint64).max) {
+            revert WorkflowStateVersionOverflow();
+        }
+
+        executedAuthorization[authorizationDigest] = true;
+        executedWorkflowStep[auth.workflowRoot][auth.stepIndex] = true;
+
+        if (!state.initialized) {
+            state.initialized = true;
+            state.stepCount = stepCount;
+        }
+
+        // _validateAuthorization has already established stepIndex < stepCount.
+        state.nextStepIndex = auth.stepIndex + 1;
+        state.stateVersion += 1;
     }
 
     // -----------------------------------------------------

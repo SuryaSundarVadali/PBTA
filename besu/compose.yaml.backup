@@ -1,0 +1,118 @@
+services:
+  validator-1:
+    image: ${BESU_IMAGE}
+    container_name: pbta-besu-validator-1
+    user: "${BESU_USER}"
+    restart: unless-stopped
+    command:
+      - --data-path=/data
+      - --genesis-file=/config/genesis.json
+      - --node-private-key-file=/keys/key
+      - --network-id=${CHAIN_ID}
+      - --p2p-host=172.30.0.11
+      - --nat-method=NONE
+      - --p2p-port=30303
+      - --bootnodes=${BOOTNODES}
+      - --rpc-http-enabled=true
+      - --rpc-http-host=0.0.0.0
+      - --rpc-http-port=8545
+      - --rpc-http-api=ETH,NET,WEB3,QBFT
+      - --host-allowlist=localhost,127.0.0.1
+    volumes:
+      - ./networkFiles/genesis.json:/config/genesis.json:ro
+      - ${V1_KEY_DIR}:/keys:ro
+      - ./data/validator-1:/data
+    ports:
+      - "127.0.0.1:8545:8545"
+    networks:
+      pbta-besu:
+        ipv4_address: 172.30.0.11
+
+  validator-2:
+    image: ${BESU_IMAGE}
+    container_name: pbta-besu-validator-2
+    user: "${BESU_USER}"
+    restart: unless-stopped
+    command:
+      - --data-path=/data
+      - --genesis-file=/config/genesis.json
+      - --node-private-key-file=/keys/key
+      - --network-id=${CHAIN_ID}
+      - --p2p-host=172.30.0.12
+      - --nat-method=NONE
+      - --p2p-port=30303
+      - --bootnodes=${BOOTNODES}
+      - --rpc-http-enabled=true
+      - --rpc-http-host=0.0.0.0
+      - --rpc-http-port=8545
+      - --rpc-http-api=ETH,NET,WEB3,QBFT
+      - --host-allowlist=localhost,127.0.0.1
+    volumes:
+      - ./networkFiles/genesis.json:/config/genesis.json:ro
+      - ${V2_KEY_DIR}:/keys:ro
+      - ./data/validator-2:/data
+    networks:
+      pbta-besu:
+        ipv4_address: 172.30.0.12
+
+  validator-3:
+    image: ${BESU_IMAGE}
+    container_name: pbta-besu-validator-3
+    user: "${BESU_USER}"
+    restart: unless-stopped
+    command:
+      - --data-path=/data
+      - --genesis-file=/config/genesis.json
+      - --node-private-key-file=/keys/key
+      - --network-id=${CHAIN_ID}
+      - --p2p-host=172.30.0.13
+      - --nat-method=NONE
+      - --p2p-port=30303
+      - --bootnodes=${BOOTNODES}
+      - --rpc-http-enabled=true
+      - --rpc-http-host=0.0.0.0
+      - --rpc-http-port=8545
+      - --rpc-http-api=ETH,NET,WEB3,QBFT
+      - --host-allowlist=localhost,127.0.0.1
+    volumes:
+      - ./networkFiles/genesis.json:/config/genesis.json:ro
+      - ${V3_KEY_DIR}:/keys:ro
+      - ./data/validator-3:/data
+    networks:
+      pbta-besu:
+        ipv4_address: 172.30.0.13
+
+  validator-4:
+    image: ${BESU_IMAGE}
+    container_name: pbta-besu-validator-4
+    user: "${BESU_USER}"
+    restart: unless-stopped
+    command:
+      - --data-path=/data
+      - --genesis-file=/config/genesis.json
+      - --node-private-key-file=/keys/key
+      - --network-id=${CHAIN_ID}
+      - --p2p-host=172.30.0.14
+      - --nat-method=NONE
+      - --p2p-port=30303
+      - --bootnodes=${BOOTNODES}
+      - --rpc-http-enabled=true
+      - --rpc-http-host=0.0.0.0
+      - --rpc-http-port=8545
+      - --rpc-http-api=ETH,NET,WEB3,QBFT
+      - --host-allowlist=localhost,127.0.0.1
+    volumes:
+      - ./networkFiles/genesis.json:/config/genesis.json:ro
+      - ${V4_KEY_DIR}:/keys:ro
+      - ./data/validator-4:/data
+    networks:
+      pbta-besu:
+        ipv4_address: 172.30.0.14
+
+networks:
+  pbta-besu:
+    name: pbta-besu
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24

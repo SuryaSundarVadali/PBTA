@@ -1,0 +1,19 @@
+{
+  "name": "pbta-besu-milestone5-integration",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "besu:up": "./scripts/start.sh",
+    "besu:down": "./scripts/stop.sh",
+    "besu:status": "./scripts/status.sh",
+    "besu:reset": "./scripts/reset.sh",
+    "besu:e2e": "node ./scripts/deploy-and-test.mjs"
+  },
+  "dependencies": {
+    "ethers": "6.15.0"
+  }
+}

@@ -1,0 +1,85 @@
+# PBTA PolicyV1: bounded private capacity/compliance/risk evaluation.
+# Compile with the pinned MASCOT engine and the PolicyV1 field prime.
+
+from Compiler.types import sint
+from Compiler.library import print_ln_to
+
+FIELD_BITS = 127
+MAX_CAPACITY_PER_PARTY = 1_000_000_000
+MAX_RISK_PER_PARTY = 10_000
+MAX_PARTIES = 16
+
+# program.args[0] is the program name. Remaining values are public compile-time args.
+n_parties = int(program.args[1])
+requested_amount = int(program.args[2])
+max_total_risk = int(program.args[3])
+context_id = program.args[4].lower()
+
+assert 2 <= n_parties <= MAX_PARTIES
+assert 1 <= requested_amount <= n_parties * MAX_CAPACITY_PER_PARTY
+assert 0 <= max_total_risk <= n_parties * MAX_RISK_PER_PARTY
+assert len(context_id) == 66 and context_id.startswith("0x")
+assert all(c in "0123456789abcdef" for c in context_id[2:])
+
+# All aggregate comparisons use 64 bits. Private inputs are first checked
+# against the complete 127-bit prime-field representation below.
+program.set_bit_length(64)
+
+
+def high_bits_are_zero(bits, first_forbidden_bit):
+    """Return a secret arithmetic bit that is 1 iff all selected bits are zero."""
+    valid = sint(1)
+    for bit in bits[first_forbidden_bit:]:
+        valid *= 1 - sint(bit)
+    return valid
+
+
+total_capacity = sint(0)
+total_risk = sint(0)
+all_inputs_valid = sint(1)
+all_parties_compliant = sint(1)
+
+for party in range(n_parties):
+    # Private input order is capacity, compliance flag, risk.
+    capacity = sint.get_input_from(party)
+    compliance_flag = sint.get_input_from(party)
+    risk_score = sint.get_input_from(party)
+
+    # Full-field bit decomposition avoids applying 64-bit comparisons to an
+    # unchecked field element. Only low policy-width bits are reconstructed.
+    capacity_bits = capacity.bit_decompose(FIELD_BITS)
+    capacity_low = sint.bit_compose(capacity_bits[:30])
+    capacity_valid = high_bits_are_zero(capacity_bits, 30)
+    capacity_valid *= capacity_low <= MAX_CAPACITY_PER_PARTY
+
+    compliance_bits = compliance_flag.bit_decompose(FIELD_BITS)
+    compliance_valid = high_bits_are_zero(compliance_bits, 1)
+    compliance_value = sint(compliance_bits[0])
+
+    risk_bits = risk_score.bit_decompose(FIELD_BITS)
+    risk_low = sint.bit_compose(risk_bits[:14])
+    risk_valid = high_bits_are_zero(risk_bits, 14)
+    risk_valid *= risk_low <= MAX_RISK_PER_PARTY
+
+    all_inputs_valid *= capacity_valid * compliance_valid * risk_valid
+    all_parties_compliant *= compliance_valid * compliance_value
+
+    # Mask invalid values before aggregation. This keeps the arithmetic bounds
+    # small even when a party supplies an out-of-range field element.
+    total_capacity += capacity_valid * capacity_low
+    total_risk += risk_valid * risk_low
+
+accepted = all_inputs_valid
+accepted *= all_parties_compliant
+accepted *= total_capacity >= requested_amount
+accepted *= total_risk <= max_total_risk
+
+# Every computing party gets its own local Boolean. The decision and private
+# inputs are not broadcast to the coordinator or other parties.
+for party in range(n_parties):
+    print_ln_to(
+        party,
+        "PBTA_MPC_RESULT_V1 %s %s",
+        context_id,
+        accepted.reveal_to(party),
+    )

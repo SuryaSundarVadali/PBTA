@@ -1,0 +1,4 @@
+repository=https://github.com/data61/MP-SPDZ
+tag=v0.4.4
+expected_short_commit=113c4e4
+protocol=MASCOT

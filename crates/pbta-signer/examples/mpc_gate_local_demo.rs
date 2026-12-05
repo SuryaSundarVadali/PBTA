@@ -89,8 +89,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Demo-only dealer key generation gives this test harness three FROST
     // KeyPackages. Production signers load their participant-local DKG output.
     let (secret_shares, _public_key_package) = frost::keys::generate_with_dealer(
-        2,
         3,
+        2,
         frost::keys::IdentifierList::Default,
         rand::rngs::OsRng,
     )?;

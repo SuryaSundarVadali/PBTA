@@ -19,6 +19,11 @@ use frost_secp256k1 as frost;
 use pbta_signer::{DkgContext, DkgRound1State, DkgRound2Envelope};
 use pbta_types::{authorization_digest, AuthorizationV1};
 
+type DemoDkgFixture = (
+    BTreeMap<frost::Identifier, pbta_signer::dkg::DkgOutput>,
+    Vec<frost::Identifier>,
+);
+
 const DEMO_PAIRWISE_KEY_TAG: &[u8] = b"PBTA-BESU-LOCAL-TEST-ONLY-PAIRWISE-v1\0";
 const CEREMONY_TAG: &[u8] = b"PBTA-BESU-LOCAL-TEST-CEREMONY-v1\0";
 const WORKFLOW_TAG: &[u8] = b"PBTA-BESU-WORKFLOW-INSTANCE-v1";
@@ -92,16 +97,7 @@ fn workflow_root(workflow_instance_id: B256, action_hash: B256) -> B256 {
     keccak256(root_preimage)
 }
 
-fn run_dkg(
-    chain_id: U256,
-    executor: Address,
-) -> Result<
-    (
-        BTreeMap<frost::Identifier, pbta_signer::dkg::DkgOutput>,
-        Vec<frost::Identifier>,
-    ),
-    Box<dyn Error>,
-> {
+fn run_dkg(chain_id: U256, executor: Address) -> Result<DemoDkgFixture, Box<dyn Error>> {
     let participant_ids: Vec<frost::Identifier> = (1u16..=3)
         .map(|value| {
             value

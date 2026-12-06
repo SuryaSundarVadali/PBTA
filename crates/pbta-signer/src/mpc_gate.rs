@@ -8,12 +8,11 @@
 //! same session and allows the existing persistent FROST flow to re-check the
 //! exact authorization after a restart.
 
-use pbta_types::authorization::PBTA_PROTOCOL_VERSION;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,12 +21,17 @@ use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     XChaCha20Poly1305, XNonce,
 };
+use pbta_types::authorization::PBTA_PROTOCOL_VERSION;
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use zeroize::Zeroizing;
 
 use crate::authorization_gate::{
     AuthorizationBinding, AuthorizationGateError, LocalAuthorizationGate,
+};
+use crate::tpm_anchor::{
+    advance_sqlite_anchor, initialize_sqlite_anchor, verify_sqlite_anchor, MonotonicAnchor,
+    TpmAnchorError, RECEIPT_ANCHOR_TABLE,
 };
 
 const MPC_CONTEXT_TAG: &[u8] = b"PBTA-MPC-CTX-v1";
@@ -90,6 +94,7 @@ pub enum MpcGateInitError {
     Database(rusqlite::Error),
     InvalidConfiguration(&'static str),
     InvalidReceiptKey,
+    Anchor(TpmAnchorError),
 }
 
 impl std::fmt::Display for MpcGateInitError {
@@ -109,6 +114,12 @@ impl From<std::io::Error> for MpcGateInitError {
 impl From<rusqlite::Error> for MpcGateInitError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Database(error)
+    }
+}
+
+impl From<TpmAnchorError> for MpcGateInitError {
+    fn from(error: TpmAnchorError) -> Self {
+        Self::Anchor(error)
     }
 }
 
@@ -161,6 +172,30 @@ impl MpcLocalAuthorizationGate {
     ) -> Result<Self, MpcGateInitError> {
         validate_config(&config)?;
         let receipts = MpcReceiptStore::open(receipt_database, receipt_key)?;
+        Ok(Self {
+            config,
+            receipts,
+            executor: Box::new(ProcessMpcPartyExecutor),
+        })
+    }
+
+    /// Opens an M9 production gate with a separate monotonic counter for the
+    /// receipt database. Encrypted MP-SPDZ transport is mandatory in this
+    /// anchored deployment constructor.
+    pub fn open_anchored(
+        config: MpcGateConfig,
+        receipt_database: impl AsRef<Path>,
+        receipt_key: Zeroizing<[u8; 32]>,
+        receipt_anchor: Arc<dyn MonotonicAnchor>,
+    ) -> Result<Self, MpcGateInitError> {
+        validate_config(&config)?;
+        if !config.encrypted_transport {
+            return Err(MpcGateInitError::InvalidConfiguration(
+                "anchored multi-host gate requires encrypted_transport = true",
+            ));
+        }
+        let receipts =
+            MpcReceiptStore::open_anchored(receipt_database, receipt_key, receipt_anchor)?;
         Ok(Self {
             config,
             receipts,
@@ -225,7 +260,8 @@ impl LocalAuthorizationGate for MpcLocalAuthorizationGate {
         binding: &AuthorizationBinding,
         signer_identifier: &[u8],
     ) -> Result<(), AuthorizationGateError> {
-        // Bind this local MPC party to its configured FROST participant.
+        // Bind the MP-SPDZ party to the actual FROST participant.
+        // This check must happen before receipt reservation or MPC execution.
         if signer_identifier != self.config.expected_frost_identifier.as_slice() {
             return Err(AuthorizationGateError::IntegrityCheckFailed);
         }
@@ -336,6 +372,7 @@ struct ReceiptRow {
 struct MpcReceiptStore {
     connection: Mutex<Connection>,
     encryption_key: Zeroizing<[u8; 32]>,
+    anchor: Option<Arc<dyn MonotonicAnchor>>,
 }
 
 impl MpcReceiptStore {
@@ -416,7 +453,24 @@ impl MpcReceiptStore {
         Ok(Self {
             connection: Mutex::new(connection),
             encryption_key,
+            anchor: None,
         })
+    }
+
+    fn open_anchored(
+        path: impl AsRef<Path>,
+        encryption_key: Zeroizing<[u8; 32]>,
+        anchor: Arc<dyn MonotonicAnchor>,
+    ) -> Result<Self, MpcGateInitError> {
+        let mut store = Self::open(path, encryption_key)?;
+        {
+            let connection = store.connection.lock().map_err(|_| {
+                MpcGateInitError::InvalidConfiguration("receipt database lock poisoned")
+            })?;
+            initialize_sqlite_anchor(&connection, RECEIPT_ANCHOR_TABLE, anchor.as_ref())?;
+        }
+        store.anchor = Some(anchor);
+        Ok(store)
     }
 
     /// Atomically reserve the session before the MPC process starts. An
@@ -431,6 +485,10 @@ impl MpcReceiptStore {
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(anchor) = self.anchor.as_ref() {
+            verify_sqlite_anchor(&transaction, RECEIPT_ANCHOR_TABLE, anchor.as_ref())
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        }
         let existing = transaction
             .query_row(
                 "SELECT context_id, encryption_nonce, ciphertext FROM pbta_mpc_receipts WHERE session_id = ?1",
@@ -473,6 +531,10 @@ impl MpcReceiptStore {
                 ciphertext,
             ],
         )?;
+        if let Some(anchor) = self.anchor.as_ref() {
+            advance_sqlite_anchor(&transaction, RECEIPT_ANCHOR_TABLE, anchor.as_ref())
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        }
         transaction.commit()?;
         Ok(ReceiptState::Reserved)
     }
@@ -488,6 +550,10 @@ impl MpcReceiptStore {
             .lock()
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(anchor) = self.anchor.as_ref() {
+            verify_sqlite_anchor(&transaction, RECEIPT_ANCHOR_TABLE, anchor.as_ref())
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+        }
         let row = transaction.query_row(
             "SELECT context_id, encryption_nonce, ciphertext FROM pbta_mpc_receipts WHERE session_id = ?1",
             params![binding.session_id().as_slice()],
@@ -521,6 +587,10 @@ impl MpcReceiptStore {
         )?;
         if changed != 1 {
             return Err(rusqlite::Error::InvalidQuery);
+        }
+        if let Some(anchor) = self.anchor.as_ref() {
+            advance_sqlite_anchor(&transaction, RECEIPT_ANCHOR_TABLE, anchor.as_ref())
+                .map_err(|_| rusqlite::Error::InvalidQuery)?;
         }
         transaction.commit()
     }
@@ -855,7 +925,26 @@ mod tests {
     use alloy_primitives::{Address, U256};
     use pbta_types::AuthorizationV1;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct TestMonotonicAnchor(Mutex<[u8; 32]>);
+
+    impl MonotonicAnchor for TestMonotonicAnchor {
+        fn read(&self) -> Result<[u8; 32], TpmAnchorError> {
+            Ok(*self.0.lock().unwrap())
+        }
+
+        fn extend(&self, value: &[u8; 32]) -> Result<(), TpmAnchorError> {
+            use sha2::Digest;
+            let mut current = self.0.lock().unwrap();
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(*current);
+            hasher.update(value);
+            *current = hasher.finalize().into();
+            Ok(())
+        }
+    }
 
     struct FakeExecutor {
         calls: Arc<AtomicUsize>,
@@ -981,6 +1070,58 @@ mod tests {
             .expect("durable accepted receipt");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         drop(reopened);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn tpm_anchored_receipt_store_detects_restored_database_snapshot() {
+        let directory = test_directory("anchored-receipt");
+        let path = directory.join("receipt.sqlite3");
+        let counter = Arc::new(TestMonotonicAnchor::default());
+        let anchor: Arc<dyn MonotonicAnchor> = counter.clone();
+        let binding = AuthorizationBinding::from_authorization(&test_authorization());
+        let context_id = B256::from([0xA9; 32]);
+
+        {
+            let store = MpcReceiptStore::open_anchored(
+                &path,
+                Zeroizing::new([0xA5; 32]),
+                Arc::clone(&anchor),
+            )
+            .expect("receipt anchor initializes at zero");
+            assert_eq!(
+                store
+                    .get_or_reserve(&binding, context_id)
+                    .expect("reserve receipt"),
+                ReceiptState::Reserved
+            );
+            let after_reserve = counter.read().unwrap();
+            assert_ne!(after_reserve, [0u8; 32]);
+            store
+                .complete(&binding, context_id, true)
+                .expect("complete receipt");
+            let after_complete = counter.read().unwrap();
+            assert_ne!(after_complete, after_reserve);
+        }
+
+        // Roll the SQLite sequence back while leaving the monotonic anchor
+        // unchanged. Reopen must quarantine the signer instead of trusting
+        // the stale ACCEPTED receipt.
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "UPDATE pbta_receipt_anchor_state SET sequence = 1 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+
+        let reopened =
+            MpcReceiptStore::open_anchored(&path, Zeroizing::new([0xA5; 32]), Arc::clone(&anchor));
+        assert!(matches!(
+            reopened,
+            Err(MpcGateInitError::Anchor(TpmAnchorError::AnchorMismatch))
+        ));
         let _ = fs::remove_dir_all(directory);
     }
 

@@ -16,6 +16,7 @@
 /// The encryption key must come from an external secure key manager.
 use std::fs::OpenOptions;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use alloy_primitives::B256;
@@ -27,6 +28,11 @@ use frost_secp256k1 as frost;
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use zeroize::Zeroizing;
+
+use crate::tpm_anchor::{
+    advance_sqlite_anchor, initialize_sqlite_anchor, verify_sqlite_anchor, MonotonicAnchor,
+    TpmAnchorError, NONCE_ANCHOR_TABLE,
+};
 
 /// Domain separation for encrypted nonce-record associated data.
 const NONCE_STORE_AAD_TAG: &[u8] = b"PBTA-FROST-NONCE-v1";
@@ -72,6 +78,9 @@ pub enum NonceStoreError {
 
     /// The stored record has an invalid structure.
     InvalidRecord,
+
+    /// The external monotonic counter and SQLite state disagree.
+    Anchor(TpmAnchorError),
 }
 
 impl std::fmt::Display for NonceStoreError {
@@ -94,6 +103,12 @@ impl From<std::io::Error> for NonceStoreError {
     }
 }
 
+impl From<TpmAnchorError> for NonceStoreError {
+    fn from(error: TpmAnchorError) -> Self {
+        Self::Anchor(error)
+    }
+}
+
 struct StoredNonceRecord {
     authorization_digest: Vec<u8>,
     signer_identifier: Vec<u8>,
@@ -110,6 +125,7 @@ struct StoredNonceRecord {
 pub struct NonceStore {
     connection: Connection,
     encryption_key: Zeroizing<[u8; 32]>,
+    anchor: Option<Arc<dyn MonotonicAnchor>>,
 }
 
 impl NonceStore {
@@ -218,7 +234,29 @@ impl NonceStore {
         Ok(Self {
             connection,
             encryption_key,
+            anchor: None,
         })
+    }
+
+    /// Opens a nonce store anchored to a hardware or externally managed
+    /// monotonic counter. Use a dedicated NV counter for this nonce database;
+    /// do not reuse the MPC receipt database's counter.
+    pub fn open_anchored(
+        path: impl AsRef<Path>,
+        encryption_key: Zeroizing<[u8; 32]>,
+        anchor: Arc<dyn MonotonicAnchor>,
+    ) -> Result<Self, NonceStoreError> {
+        let mut store = Self::open(path, encryption_key)?;
+        initialize_sqlite_anchor(&store.connection, NONCE_ANCHOR_TABLE, anchor.as_ref())?;
+        store.anchor = Some(anchor);
+        Ok(store)
+    }
+
+    fn verify_anchor(&self) -> Result<(), NonceStoreError> {
+        if let Some(anchor) = self.anchor.as_ref() {
+            verify_sqlite_anchor(&self.connection, NONCE_ANCHOR_TABLE, anchor.as_ref())?;
+        }
+        Ok(())
     }
 
     /// Encrypts and durably stores a new pending nonce.
@@ -282,6 +320,9 @@ impl NonceStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(anchor) = self.anchor.as_ref() {
+            verify_sqlite_anchor(&transaction, NONCE_ANCHOR_TABLE, anchor.as_ref())?;
+        }
 
         let inserted = transaction.execute(
             "
@@ -311,6 +352,9 @@ impl NonceStore {
         if inserted != 1 {
             return Err(NonceStoreError::DuplicateRecord);
         }
+        if let Some(anchor) = self.anchor.as_ref() {
+            advance_sqlite_anchor(&transaction, NONCE_ANCHOR_TABLE, anchor.as_ref())?;
+        }
 
         transaction.commit()?;
 
@@ -329,6 +373,7 @@ impl NonceStore {
         authorization_digest: B256,
         signer_identifier: &frost::Identifier,
     ) -> Result<frost::round1::SigningCommitments, NonceStoreError> {
+        self.verify_anchor()?;
         let record = read_record(&self.connection, session_id)?;
 
         validate_pending_record(&record, authorization_digest, signer_identifier)?;
@@ -355,6 +400,9 @@ impl NonceStore {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(anchor) = self.anchor.as_ref() {
+            verify_sqlite_anchor(&transaction, NONCE_ANCHOR_TABLE, anchor.as_ref())?;
+        }
 
         let record = read_record(&transaction, session_id)?;
 
@@ -372,8 +420,13 @@ impl NonceStore {
         if updated != 1 {
             return Err(NonceStoreError::AlreadyConsumed);
         }
+        if let Some(anchor) = self.anchor.as_ref() {
+            advance_sqlite_anchor(&transaction, NONCE_ANCHOR_TABLE, anchor.as_ref())?;
+        }
 
-        // This commit is the one-time consumption boundary.
+        // This commit is the one-time consumption boundary. The external
+        // monotonic counter is advanced first; a crash before this commit
+        // leaves a detectable mismatch and the store fails closed on reopen.
         transaction.commit()?;
 
         // Do not decrypt or expose nonce material before the durable
@@ -515,6 +568,25 @@ mod tests {
     use alloy_primitives::B256;
     use frost_secp256k1 as frost;
     use rand::RngCore;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct TestMonotonicAnchor(Mutex<[u8; 32]>);
+
+    impl MonotonicAnchor for TestMonotonicAnchor {
+        fn read(&self) -> Result<[u8; 32], TpmAnchorError> {
+            Ok(*self.0.lock().unwrap())
+        }
+        fn extend(&self, value: &[u8; 32]) -> Result<(), TpmAnchorError> {
+            use sha2::Digest;
+            let mut current = self.0.lock().unwrap();
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(*current);
+            hasher.update(value);
+            *current = hasher.finalize().into();
+            Ok(())
+        }
+    }
 
     const TEST_KEY: [u8; 32] = [0xA5; 32];
 
@@ -610,6 +682,50 @@ mod tests {
         ));
 
         drop(reopened);
+        cleanup_database(&path);
+    }
+
+    #[test]
+    fn tpm_anchored_nonce_store_detects_restored_database_snapshot() {
+        let path = temporary_database_path();
+        let counter = Arc::new(TestMonotonicAnchor::default());
+        let anchor: Arc<dyn MonotonicAnchor> = counter.clone();
+        let session_id = B256::from([0xD1; 32]);
+        let digest = B256::from([0xD2; 32]);
+        let (identifier, nonces, expected_commitments) = fresh_frost_nonce();
+
+        {
+            let mut store = NonceStore::open_anchored(&path, test_key(), Arc::clone(&anchor))
+                .expect("anchored nonce store opens at counter zero");
+            let commitments = store
+                .store_pending(session_id, digest, &identifier, &nonces)
+                .expect("anchored nonce reservation commits");
+            assert_eq!(commitments, expected_commitments);
+            let after_reserve = counter.read().unwrap();
+            assert_ne!(after_reserve, [0u8; 32]);
+            store
+                .consume_pending(session_id, digest, &identifier)
+                .expect("anchored nonce consumption commits");
+            let after_consume = counter.read().unwrap();
+            assert_ne!(after_consume, after_reserve);
+        }
+
+        // Emulate restoring a database snapshot taken after reservation but
+        // before nonce consumption. The TPM NV Extend anchor remains at 2.
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "UPDATE pbta_nonce_anchor_state SET sequence = 1 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+
+        let reopened = NonceStore::open_anchored(&path, test_key(), Arc::clone(&anchor));
+        assert!(matches!(
+            reopened,
+            Err(NonceStoreError::Anchor(TpmAnchorError::AnchorMismatch))
+        ));
         cleanup_database(&path);
     }
 

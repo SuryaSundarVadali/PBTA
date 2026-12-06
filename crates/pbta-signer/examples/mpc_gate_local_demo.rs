@@ -67,6 +67,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     prepare_private_directory(&state_dir)?;
     prepare_private_directory(&key_dir)?;
     let policy_id = derive_policy_id(&repo_root, &mp_spdz_home)?;
+    let party_home_root = std::env::var_os("PBTA_MPC_PARTY_HOME_ROOT").map(PathBuf::from);
+    let encrypted_transport = std::env::var("PBTA_MPC_ENCRYPTED_TRANSPORT")
+        .ok()
+        .as_deref()
+        == Some("1");
 
     // This AuthorizationV1 is a local integration fixture only. It is not a
     // valid request for a deployed executor and must never be signed/submitted.
@@ -135,16 +140,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         let receipt_db = party_state.join("mpc-receipts.sqlite3");
         let nonce_db = party_state.join("frost-nonces.sqlite3");
         let party_authorization = authorization.clone();
+        let party_mp_spdz_home = party_home_root
+            .as_ref()
+            .map(|root| root.join(format!("party-{party_id}")))
+            .unwrap_or_else(|| mp_spdz_home.clone());
         let config = MpcGateConfig {
             repository_root: repo_root.clone(),
-            mp_spdz_home: mp_spdz_home.clone(),
+            mp_spdz_home: party_mp_spdz_home,
             run_root: party_run_root,
             party_id,
             party_count: 3,
             requested_amount,
             max_total_risk,
             first_party_host: "localhost".to_string(),
-            encrypted_transport: false,
+            encrypted_transport,
             port_base: 28_500,
             timeout: Duration::from_secs(900),
             approved_policy_id: policy_id,

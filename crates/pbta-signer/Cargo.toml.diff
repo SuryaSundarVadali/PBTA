@@ -1,0 +1,6 @@
+--- a/crates/pbta-signer/Cargo.toml
++++ b/crates/pbta-signer/Cargo.toml
+@@ -15,1 +15,3 @@
+ k256 = { version = "=0.13.4", features = ["arithmetic"] }
++rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
++rustls-pemfile = "=2.2.0"

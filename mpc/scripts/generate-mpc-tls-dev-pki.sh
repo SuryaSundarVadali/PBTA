@@ -36,7 +36,7 @@ for ((party = 0; party < PARTIES; party++)); do
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth,clientAuth
-subjectAltName=DNS:pbta-mpc-p${party}.local
+subjectAltName=DNS:P${party},DNS:pbta-mpc-p${party}.local
 EXT
   openssl x509 -req -sha256 -days 825 \
     -in "$work/P${party}.csr" \

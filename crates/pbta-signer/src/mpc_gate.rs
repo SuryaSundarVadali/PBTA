@@ -671,6 +671,48 @@ trait MpcPartyExecutor {
     ) -> Result<bool, AuthorizationGateError>;
 }
 
+fn emit_bounded_diagnostic(label: &str, bytes: &[u8]) {
+    const MAX_DIAGNOSTIC_BYTES: usize = 8 * 1024;
+
+    if bytes.is_empty() {
+        eprintln!("[PBTA-MPC] {label}: stderr/stdout was empty");
+        return;
+    }
+
+    let start = bytes.len().saturating_sub(MAX_DIAGNOSTIC_BYTES);
+    let truncated = &bytes[start..];
+
+    eprintln!(
+        "[PBTA-MPC] {label}: showing last {} of {} bytes",
+        truncated.len(),
+        bytes.len()
+    );
+
+    eprintln!("{}", String::from_utf8_lossy(truncated));
+}
+
+fn report_preserved_diagnostics(
+    party_id: u16,
+    diagnostic_path: &Path,
+    preserve_result: std::io::Result<()>,
+) {
+    match preserve_result {
+        Ok(()) => {
+            eprintln!(
+                "[PBTA-MPC][party={}] failure diagnostics retained in private directory: {}",
+                party_id,
+                diagnostic_path.display()
+            );
+        }
+        Err(error) => {
+            eprintln!(
+                "[PBTA-MPC][party={}] could not preserve diagnostics: {}. The temporary directory will be removed.",
+                party_id, error
+            );
+        }
+    }
+}
+
 struct ProcessMpcPartyExecutor;
 
 impl MpcPartyExecutor for ProcessMpcPartyExecutor {
@@ -682,7 +724,9 @@ impl MpcPartyExecutor for ProcessMpcPartyExecutor {
     ) -> Result<bool, AuthorizationGateError> {
         let prepare_script = config.repository_root.join("mpc/scripts/prepare-policy.sh");
         let expected_policy_id = config.approved_policy_id.to_string();
-        let prepared = Command::new("bash")
+
+        // Stage 1: validate and compile the exact context-specific MPC program.
+        let prepared = match Command::new("bash")
             .arg(&prepare_script)
             .arg(config.party_count.to_string())
             .arg(config.requested_amount.to_string())
@@ -691,40 +735,113 @@ impl MpcPartyExecutor for ProcessMpcPartyExecutor {
             .arg(expected_policy_id)
             .env("MP_SPDZ_HOME", &config.mp_spdz_home)
             .output()
-            .map_err(|_| AuthorizationGateError::Unavailable)?;
+        {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!(
+                    "[PBTA-MPC][party={}] failed to launch prepare-policy.sh: {}",
+                    config.party_id, error
+                );
+                return Err(AuthorizationGateError::Unavailable);
+            }
+        };
+
         if !prepared.status.success() {
+            eprintln!(
+                "[PBTA-MPC][party={}] policy preparation failed: status={:?}, exit_code={:?}",
+                config.party_id,
+                prepared.status,
+                prepared.status.code()
+            );
+            emit_bounded_diagnostic(
+                &format!("party {} prepare-policy.sh stderr", config.party_id),
+                &prepared.stderr,
+            );
             return Err(AuthorizationGateError::Unavailable);
         }
-        let prepared_stdout = String::from_utf8(prepared.stdout)
-            .map_err(|_| AuthorizationGateError::IntegrityCheckFailed)?;
-        let program_name = parse_prepared_program_name(
+
+        let prepared_stdout = match String::from_utf8(prepared.stdout) {
+            Ok(stdout) => stdout,
+            Err(error) => {
+                eprintln!(
+                    "[PBTA-MPC][party={}] prepare-policy.sh returned invalid UTF-8: {}",
+                    config.party_id, error
+                );
+                return Err(AuthorizationGateError::IntegrityCheckFailed);
+            }
+        };
+
+        let program_name = match parse_prepared_program_name(
             &prepared_stdout,
             context_id,
             config.approved_policy_id,
             config.party_count,
             config.requested_amount,
             config.max_total_risk,
-        )
-        .ok_or(AuthorizationGateError::IntegrityCheckFailed)?;
+        ) {
+            Some(name) => name,
+            None => {
+                eprintln!(
+                    "[PBTA-MPC][party={}] preparation succeeded, but its output did not contain a valid program name",
+                    config.party_id
+                );
+                emit_bounded_diagnostic(
+                    &format!("party {} prepare-policy.sh stdout", config.party_id),
+                    prepared_stdout.as_bytes(),
+                );
+                return Err(AuthorizationGateError::IntegrityCheckFailed);
+            }
+        };
 
-        let run_dir = create_private_run_dir(&config.run_root, context_id, config.party_id)
-            .map_err(|_| AuthorizationGateError::Unavailable)?;
+        eprintln!(
+            "[PBTA-MPC][party={}] prepared program successfully: {}",
+            config.party_id, program_name
+        );
+
+        // Stage 2: create an isolated, private run directory.
+        let mut run_dir = create_private_run_dir(&config.run_root, context_id, config.party_id)
+            .map_err(|error| {
+                eprintln!(
+                    "[PBTA-MPC][party={}] failed to create run directory: {}",
+                    config.party_id, error
+                );
+                AuthorizationGateError::Unavailable
+            })?;
+
         let input_prefix = run_dir.join("Input");
         let output_prefix = run_dir.join("Output");
         let input_path = run_dir.join(format!("Input-P{}-0", config.party_id));
-        write_private_input(&input_path, config.private_input)
-            .map_err(|_| AuthorizationGateError::Unavailable)?;
+
+        write_private_input(&input_path, config.private_input).map_err(|error| {
+            eprintln!(
+                "[PBTA-MPC][party={}] failed to stage private MPC input: {}",
+                config.party_id, error
+            );
+            AuthorizationGateError::Unavailable
+        })?;
 
         let stdout_path = run_dir.join("mascot.stdout");
         let stderr_path = run_dir.join("mascot.stderr");
-        let stdout =
-            create_private_file(&stdout_path).map_err(|_| AuthorizationGateError::Unavailable)?;
-        let stderr =
-            create_private_file(&stderr_path).map_err(|_| AuthorizationGateError::Unavailable)?;
 
+        let stdout = create_private_file(&stdout_path).map_err(|error| {
+            eprintln!(
+                "[PBTA-MPC][party={}] failed to create MASCOT stdout log: {}",
+                config.party_id, error
+            );
+            AuthorizationGateError::Unavailable
+        })?;
+
+        let stderr = create_private_file(&stderr_path).map_err(|error| {
+            eprintln!(
+                "[PBTA-MPC][party={}] failed to create MASCOT stderr log: {}",
+                config.party_id, error
+            );
+            AuthorizationGateError::Unavailable
+        })?;
+
+        // Stage 3: launch the participant's own MASCOT runtime.
         let binary = config.mp_spdz_home.join("mascot-party.x");
-        // MP-SPDZ's executable interface takes PARTY_ID and PROGRAM_NAME
-        // before the run-time options (the same order used by M6's launcher).
+
         let mut command = Command::new(binary);
         command
             .arg(config.party_id.to_string())
@@ -741,39 +858,148 @@ impl MpcPartyExecutor for ProcessMpcPartyExecutor {
             .arg(config.port_base.to_string())
             .arg("-h")
             .arg(&config.first_party_host);
+
         if config.encrypted_transport {
             command.arg("-e");
         }
-        let mut child = command
+
+        let mut child = match command
             .current_dir(&config.mp_spdz_home)
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
             .spawn()
-            .map_err(|_| AuthorizationGateError::Unavailable)?;
+        {
+            Ok(child) => child,
+            Err(error) => {
+                let diagnostic_path = run_dir.path().to_path_buf();
+                let preserve_result = run_dir.preserve_diagnostics();
 
-        let status = wait_with_timeout(&mut child, config.timeout)?;
+                eprintln!(
+                    "[PBTA-MPC][party={}] failed to launch mascot-party.x: {}",
+                    config.party_id, error
+                );
+
+                report_preserved_diagnostics(config.party_id, &diagnostic_path, preserve_result);
+
+                return Err(AuthorizationGateError::Unavailable);
+            }
+        };
+
+        eprintln!(
+            "[PBTA-MPC][party={}] MASCOT process started; encrypted_transport={}",
+            config.party_id, config.encrypted_transport
+        );
+
+        // Stage 4: wait for MASCOT, preserving logs on failure.
+        let status = match wait_with_timeout(&mut child, config.timeout) {
+            Ok(status) => status,
+            Err(error) => {
+                let diagnostic_path = run_dir.path().to_path_buf();
+                let preserve_result = run_dir.preserve_diagnostics();
+
+                eprintln!(
+                    "[PBTA-MPC][party={}] MASCOT did not complete successfully; it timed out or process monitoring failed: {:?}",
+                    config.party_id, error
+                );
+
+                report_preserved_diagnostics(config.party_id, &diagnostic_path, preserve_result);
+
+                return Err(AuthorizationGateError::Unavailable);
+            }
+        };
+
         if !status.success() {
+            let diagnostic_path = run_dir.path().to_path_buf();
+            let preserve_result = run_dir.preserve_diagnostics();
+
+            eprintln!(
+                "[PBTA-MPC][party={}] MASCOT exited unsuccessfully: status={:?}, exit_code={:?}",
+                config.party_id,
+                status,
+                status.code()
+            );
+
+            report_preserved_diagnostics(config.party_id, &diagnostic_path, preserve_result);
+
             return Err(AuthorizationGateError::Unavailable);
         }
 
+        eprintln!(
+            "[PBTA-MPC][party={}] MASCOT process exited successfully",
+            config.party_id
+        );
+
+        // Stage 5: validate the local decision output.
         let output_path = run_dir.join(format!("Output-P{}-0", config.party_id));
-        read_local_decision(&output_path, context_id)
-            .ok_or(AuthorizationGateError::IntegrityCheckFailed)
+
+        match read_local_decision(&output_path, context_id) {
+            Some(decision) => Ok(decision),
+            None => {
+                let diagnostic_path = run_dir.path().to_path_buf();
+                let preserve_result = run_dir.preserve_diagnostics();
+
+                eprintln!(
+                    "[PBTA-MPC][party={}] MASCOT completed, but the expected decision output failed validation",
+                    config.party_id
+                );
+
+                report_preserved_diagnostics(config.party_id, &diagnostic_path, preserve_result);
+
+                Err(AuthorizationGateError::IntegrityCheckFailed)
+            }
+        }
     }
 }
 
-struct PrivateRunDirectory(PathBuf);
+struct PrivateRunDirectory {
+    path: PathBuf,
+    retain_diagnostics: bool,
+}
 
 impl PrivateRunDirectory {
     fn join(&self, path: impl AsRef<Path>) -> PathBuf {
-        self.0.join(path)
+        self.path.join(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Preserve only MASCOT stdout/stderr logs.
+    ///
+    /// Private MPC inputs and generated outputs are removed before the
+    /// directory is retained for operational diagnosis.
+    fn preserve_diagnostics(&mut self) -> std::io::Result<()> {
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+
+            if name == "mascot.stdout" || name == "mascot.stderr" {
+                continue;
+            }
+
+            let entry_path = entry.path();
+            let file_type = entry.file_type()?;
+
+            if file_type.is_dir() {
+                fs::remove_dir_all(entry_path)?;
+            } else {
+                fs::remove_file(entry_path)?;
+            }
+        }
+
+        self.retain_diagnostics = true;
+        Ok(())
     }
 }
 
 impl Drop for PrivateRunDirectory {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if !self.retain_diagnostics {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -803,7 +1029,10 @@ fn create_private_run_dir(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
     }
-    Ok(PrivateRunDirectory(path))
+    Ok(PrivateRunDirectory {
+        path,
+        retain_diagnostics: false,
+    })
 }
 
 fn create_private_file(path: &Path) -> std::io::Result<File> {

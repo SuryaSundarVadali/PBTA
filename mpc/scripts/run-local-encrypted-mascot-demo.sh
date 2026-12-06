@@ -40,7 +40,7 @@ run_case() {
     cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p pbta-signer \
       --example mpc_gate_local_demo -- \
       1000000000 "$limit" "$session" "$input_root" \
-      "$state_dir" "$KEY_DIR" "$MP_SPDZ_HOME" | tee "$log_file"
+      "$state_dir" "$KEY_DIR" "$MP_SPDZ_HOME" 2>&1 | tee "$log_file"
   grep -q "^accepted=${expected}$" "$log_file" || {
     echo "ERROR: $label case did not produce accepted=$expected" >&2
     exit 1

@@ -98,15 +98,31 @@ impl Tpm2NvExtendAnchor {
 
     fn read_raw(&self) -> Result<[u8; 32], TpmAnchorError> {
         let output = Command::new("tpm2_nvread")
-            .args(["-C", "o", "-s", "32", "-o", "-", self.index.as_str()])
+            .args(["-C", "o", "-s", "32", self.index.as_str()])
             .output()
             .map_err(|_| TpmAnchorError::ToolUnavailable)?;
+
         if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+
+            // TPM_RC_NV_UNINITIALIZED (0x14A) means the NV Extend index
+            // exists but has not yet received its first extend operation.
+            // Its logical initial value for NV Extend is 32 zero bytes.
+            if stderr.contains("0x0000014a")
+                || stderr.contains("0x14a")
+                || stderr.contains("tpm_rc_nv_uninitialized")
+                || stderr.contains("used before being initialized")
+            {
+                return Ok([0u8; 32]);
+            }
+
             return Err(TpmAnchorError::CommandFailed(format!(
-                "tpm2_nvread exited with status {}",
-                output.status
+                "tpm2_nvread exited with status {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
+
         output
             .stdout
             .as_slice()

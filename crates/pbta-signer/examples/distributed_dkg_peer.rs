@@ -101,9 +101,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     let context_hash = context.context_hash()?;
 
     ensure_private_directory(&state_dir)?;
-    let ceremony_ledger_path = state_dir.join("dkg-ceremonies.sqlite3");
-    let mut ceremony_store = open_ceremony_store(&ceremony_ledger_path)?;
-    ceremony_store.reserve(ceremony_id, context_hash)?;
     let encryption_key = load_local_dkg_key(&dkg_key_file)?;
 
     let tls_config = build_tls_config(party_id, local_identifier, &pki_root)?;
@@ -126,6 +123,14 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Err("peer mesh does not contain the complete DKG roster".into());
     }
     println!("party={party_id} authenticated_peers={}", channels.len());
+
+    // Reserve the anchored ceremony only after the complete authenticated
+    // peer mesh is established, but before any DKG protocol messages are sent.
+    let ceremony_ledger_path = state_dir.join("dkg-ceremonies.sqlite3");
+    let mut ceremony_store = open_ceremony_store(&ceremony_ledger_path)?;
+    ceremony_store.reserve(ceremony_id, context_hash)?;
+
+    println!("party={party_id} ceremony_reserved=1");
 
     // DKG round one: local secret state never leaves this process. Only the
     // public broadcast package is sent to the other participants.
@@ -322,6 +327,9 @@ fn connect_full_mesh(
     let accept_handle = if party_id > 0 {
         let listener = TcpListener::bind(local_bind)?;
         listener.set_nonblocking(true)?;
+
+        println!("party={party_id} listener_ready={local_bind}");
+        std::io::stdout().flush()?;
         let accept_config = config.clone();
         let expected_inbound = usize::from(party_id);
         Some(thread::spawn(move || {

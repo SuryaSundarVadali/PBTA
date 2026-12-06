@@ -7,17 +7,18 @@
 //! own FROST nonce, and exchange commitments/signature shares over mTLS.
 //! P2 executes the third MASCOT party but does not load a FROST signing key.
 //!
-//! The supplied local runner uses one development host and unencrypted
-//! MP-SPDZ transport. The signer-to-signer FROST channel is still mTLS.
-//! This example is not a production deployment template: production requires
-//! one signer process per independently administered host, encrypted MP-SPDZ
-//! transport, TPM/external monotonic anchors, and trusted local configuration.
+//! The supplied anchored local runner uses one development host, encrypted
+//! MP-SPDZ transport, and TPM NV-Extend anchors through a swtpm simulator.
+//! The signer-to-signer FROST channel uses mTLS. This example is not a
+//! production deployment template: production requires independently
+//! administered hosts, physical TPMs or an externally controlled monotonic
+//! anchor service, and trusted per-host configuration.
 
 use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -179,7 +180,7 @@ fn load_dkg_artifacts(
     }
 
     let encrypted_path = artifact_dir.join(format!("{stem}.keypkg"));
-    let encrypted = EncryptedKeyPackage::decode(&fs::read(encrypted_path)?)?;
+    let encrypted = EncryptedKeyPackage::decode(&fs::read(&encrypted_path)?)?;
     let key_path = key_dir.join(format!("party-{party_id}.dkg.key"));
     let encryption_key = read_local_dkg_key(&key_path)?;
     let key_package = open_key_package(&encrypted, &descriptor, &encryption_key)?;
@@ -242,9 +243,15 @@ fn make_workflow_root(session_id: B256, action_hash: B256) -> B256 {
 }
 
 fn derive_policy_id(repo_root: &Path, mp_spdz_home: &Path) -> Result<B256, Box<dyn Error>> {
+    // The party runtime home carries its own Player-Data but is not the
+    // canonical MP-SPDZ Git checkout. Derive the approved policy ID from the
+    // canonical source tree while launching MASCOT from the party runtime home.
+    let canonical_home = env::var_os("PBTA_MP_SPDZ_CANONICAL_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| mp_spdz_home.to_path_buf());
     let output = Command::new("bash")
         .arg(repo_root.join("mpc/scripts/derive-policy-id.sh"))
-        .env("MP_SPDZ_HOME", mp_spdz_home)
+        .env("MP_SPDZ_HOME", canonical_home)
         .output()?;
     if !output.status.success() {
         return Err(invalid_data(format!(
@@ -319,6 +326,138 @@ fn build_authorization(
     Ok((authorization, digest, requested_amount, max_total_risk))
 }
 
+fn hex_prefixed(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(2 + bytes.len() * 2);
+    output.push_str("0x");
+    for byte in bytes {
+        use std::fmt::Write as FmtWrite;
+        write!(&mut output, "{byte:02x}").expect("String formatting cannot fail");
+    }
+    output
+}
+
+/// Writes a public-only fixture that the local Besu runner can submit after
+/// independently validating the aggregate signature. No private key, nonce,
+/// receipt plaintext, or signature share is written here.
+fn write_besu_signature_fixture(
+    output_path: &Path,
+    descriptor: &pbta_signer::dkg::GroupKeyDescriptor,
+    authorization: &AuthorizationV1,
+    signature_bytes: &[u8],
+    requested_amount: u64,
+) -> Result<(), Box<dyn Error>> {
+    if signature_bytes.len() != 65 {
+        return Err(invalid_data("Besu fixture requires a 65-byte FROST signature").into());
+    }
+
+    let target = Address::from_str(&env::var("PBTA_TARGET")?)?;
+    let action_data = execute_amount_calldata(requested_amount);
+    let workflow_instance_id =
+        keccak256([WORKFLOW_TAG, authorization.session_id.as_slice()].concat());
+
+    let participant_ids_json = descriptor
+        .participant_ids
+        .iter()
+        .map(|identifier| format!("\"{}\"", hex_prefixed(identifier.as_slice())))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let json = format!(
+        r#"{{
+  "chainId": "{chain_id}",
+  "executorAddress": "{executor}",
+  "targetAddress": "{target}",
+  "ceremonyId": "{ceremony_id}",
+  "groupKeyId": "{group_key_id}",
+  "epoch": "{epoch}",
+  "threshold": {threshold},
+  "participantCount": {participant_count},
+  "participantIds": [{participant_ids}],
+  "rosterHash": "{roster_hash}",
+  "transcriptHash": "{transcript_hash}",
+  "publicKeyX": "{public_key_x}",
+  "publicKeyY": "{public_key_y}",
+  "workflowInstanceId": "{workflow_instance_id}",
+  "stepCount": 1,
+  "workflowProof": [],
+  "authorizationDigest": "{authorization_digest}",
+  "authorization": {{
+    "protocolVersion": {protocol_version},
+    "chainId": "{chain_id}",
+    "executorContract": "{executor}",
+    "groupKeyId": "{group_key_id}",
+    "epoch": "{epoch}",
+    "workflowRoot": "{workflow_root}",
+    "stepIndex": {step_index},
+    "actionHash": "{action_hash}",
+    "policyId": "{policy_id}",
+    "inputCommitmentRoot": "{input_commitment_root}",
+    "sessionId": "{session_id}",
+    "expectedStateVersion": "{expected_state_version}",
+    "expiry": "{expiry}"
+  }},
+  "action": {{
+    "target": "{target}",
+    "value": "0",
+    "data": "{action_data}"
+  }},
+  "signature": "{signature}",
+  "mpcAccepted": true,
+  "frostSignerCount": 2
+}}
+"#,
+        chain_id = authorization.chain_id,
+        executor = hex_prefixed(authorization.executor_contract.as_slice()),
+        target = hex_prefixed(target.as_slice()),
+        ceremony_id = hex_prefixed(descriptor.ceremony_id.as_slice()),
+        group_key_id = hex_prefixed(descriptor.group_key_id.as_slice()),
+        epoch = descriptor.epoch,
+        threshold = descriptor.min_signers,
+        participant_count = descriptor.max_signers,
+        participant_ids = participant_ids_json,
+        roster_hash = hex_prefixed(descriptor.roster_hash.as_slice()),
+        transcript_hash = hex_prefixed(descriptor.transcript_hash.as_slice()),
+        public_key_x = hex_prefixed(descriptor.group_public_key_x.as_slice()),
+        public_key_y = hex_prefixed(descriptor.group_public_key_y.as_slice()),
+        workflow_instance_id = hex_prefixed(workflow_instance_id.as_slice()),
+        authorization_digest = hex_prefixed(authorization_digest(authorization).as_slice()),
+        protocol_version = authorization.protocol_version,
+        workflow_root = hex_prefixed(authorization.workflow_root.as_slice()),
+        step_index = authorization.step_index,
+        action_hash = hex_prefixed(authorization.action_hash.as_slice()),
+        policy_id = hex_prefixed(authorization.policy_id.as_slice()),
+        input_commitment_root = hex_prefixed(authorization.input_commitment_root.as_slice()),
+        session_id = hex_prefixed(authorization.session_id.as_slice()),
+        expected_state_version = authorization.expected_state_version,
+        expiry = authorization.expiry,
+        action_data = hex_prefixed(&action_data),
+        signature = hex_prefixed(signature_bytes),
+    );
+
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(output_path)?;
+    file.write_all(json.as_bytes())?;
+    file.sync_all()?;
+
+    println!("besu_public_signature_fixture={}", output_path.display());
+    Ok(())
+}
+
 fn private_input(party_id: u16) -> Result<PrivatePolicyInput, Box<dyn Error>> {
     let capacity_name = format!("PBTA_PRIVATE_CAPACITY_{party_id}");
     let compliant_name = format!("PBTA_PRIVATE_COMPLIANT_{party_id}");
@@ -381,39 +520,47 @@ struct GateConfigParams<'a> {
     party_id: u16,
     identifier: frost::Identifier,
     authorization: &'a AuthorizationV1,
-    policy_id: B256,
     requested_amount: u64,
     max_total_risk: u64,
 }
 
 fn make_gate_config(params: GateConfigParams<'_>) -> Result<MpcGateConfig, Box<dyn Error>> {
-    let party_state = params.state_root.join(format!("party-{}", params.party_id));
+    let GateConfigParams {
+        repo_root,
+        mp_spdz_home,
+        state_root,
+        party_id,
+        identifier,
+        authorization,
+        requested_amount,
+        max_total_risk,
+    } = params;
 
+    let party_state = state_root.join(format!("party-{party_id}"));
     ensure_private_directory(&party_state)?;
-
     let run_root = party_state.join("runs");
     ensure_private_directory(&run_root)?;
 
     Ok(MpcGateConfig {
-        repository_root: params.repo_root.to_path_buf(),
-        mp_spdz_home: params.mp_spdz_home.to_path_buf(),
+        repository_root: repo_root.to_path_buf(),
+        mp_spdz_home: mp_spdz_home.to_path_buf(),
         run_root,
-        party_id: params.party_id,
+        party_id,
         party_count: PARTY_COUNT,
-        requested_amount: params.requested_amount,
-        max_total_risk: params.max_total_risk,
+        requested_amount,
+        max_total_risk,
         first_party_host: env_string("PBTA_MPC_FIRST_PARTY_HOST", "127.0.0.1"),
         encrypted_transport: env_bool("PBTA_MPC_ENCRYPTED_TRANSPORT", false)?,
         port_base: env_u16("PBTA_MPC_PORT_BASE", 29500)?,
         timeout: Duration::from_secs(env_u64("PBTA_MPC_TIMEOUT_SECONDS", 900)?),
-        approved_policy_id: params.policy_id,
-        expected_chain_id: params.authorization.chain_id,
-        expected_executor_contract: params.authorization.executor_contract,
-        expected_action_hash: params.authorization.action_hash,
-        expected_group_key_id: params.authorization.group_key_id,
-        expected_epoch: params.authorization.epoch,
-        expected_frost_identifier: params.identifier.serialize(),
-        private_input: private_input(params.party_id)?,
+        approved_policy_id: authorization.policy_id,
+        expected_chain_id: authorization.chain_id,
+        expected_executor_contract: authorization.executor_contract,
+        expected_action_hash: authorization.action_hash,
+        expected_group_key_id: authorization.group_key_id,
+        expected_epoch: authorization.epoch,
+        expected_frost_identifier: identifier.serialize(),
+        private_input: private_input(party_id)?,
     })
 }
 
@@ -585,7 +732,6 @@ fn run_party(params: PartyRunParams<'_>) -> Result<(), Box<dyn Error>> {
         party_id,
         identifier,
         authorization: &authorization,
-        policy_id: authorization.policy_id,
         requested_amount,
         max_total_risk,
     })?;
@@ -736,8 +882,7 @@ fn run_party(params: PartyRunParams<'_>) -> Result<(), Box<dyn Error>> {
         .verifying_key()
         .verify(digest.as_slice(), &signature)?;
 
-    let mut altered_digest = [0u8; 32];
-    altered_digest.copy_from_slice(digest.as_slice());
+    let mut altered_digest = digest.0;
     altered_digest[0] ^= 1;
     if artifacts
         .public_key_package
@@ -755,6 +900,17 @@ fn run_party(params: PartyRunParams<'_>) -> Result<(), Box<dyn Error>> {
         return Err(invalid_data("unexpected secp256k1 FROST signature length").into());
     }
     let signature_hash = keccak256(&signature_bytes);
+    if party_id == 0 {
+        if let Some(path) = env::var_os("PBTA_M9_BESU_FIXTURE_PATH") {
+            write_besu_signature_fixture(
+                Path::new(&path),
+                descriptor,
+                &authorization,
+                &signature_bytes,
+                requested_amount,
+            )?;
+        }
+    }
     channel.close()?;
 
     println!("PBTA_M9_DISTRIBUTED_FROST_SIGNING_V1: PASS party={party_id}");

@@ -20,7 +20,7 @@ unset PBTA_DKG_ANCHOR_NV_INDEX
 umask 077
 mkdir -p "$STATE_ROOT" "$KEY_DIR"
 chmod 700 "$STATE_ROOT" "$KEY_DIR"
-"$ROOT/mpc/scripts/init-local-dkg-keys.sh" "$KEY_DIR" 3
+bash "$ROOT/mpc/scripts/init-local-dkg-keys.sh" "$KEY_DIR" 3
 
 cargo build --manifest-path "$ROOT/Cargo.toml" -p pbta-signer --example distributed_dkg_peer
 BIN="$ROOT/target/debug/examples/distributed_dkg_peer"

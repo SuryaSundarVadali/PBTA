@@ -568,6 +568,8 @@ pub enum PeerMessageKind {
     DkgTranscriptVote = 2,
     DkgRound2 = 3,
     DkgOutputVote = 4,
+    FrostSigningCommitment = 5,
+    FrostSignatureShare = 6,
 }
 
 impl TryFrom<u8> for PeerMessageKind {
@@ -579,6 +581,8 @@ impl TryFrom<u8> for PeerMessageKind {
             2 => Ok(Self::DkgTranscriptVote),
             3 => Ok(Self::DkgRound2),
             4 => Ok(Self::DkgOutputVote),
+            5 => Ok(Self::FrostSigningCommitment),
+            6 => Ok(Self::FrostSignatureShare),
             _ => Err(PeerTransportError::InvalidFrame),
         }
     }

@@ -24,12 +24,14 @@ else
   exit 1
 fi
 
-# Do not extract absolute or traversal paths from an untrusted tarball.
-if tar -tzf "$ARCHIVE" | grep -Eq '(^/|(^|/)\.\.(\/|$))'; then
+# Read the archive listing once. Avoid grep -q closing the tar pipe early
+# under Bash pipefail, which can produce a false missing-file result.
+ARCHIVE_LIST="$(tar -tzf "$ARCHIVE")"
+if grep -Eq '(^/|(^|/)\.\.(\/|$))' <<<"$ARCHIVE_LIST"; then
   echo "ERROR: archive contains an unsafe path" >&2
   exit 1
 fi
-if ! tar -tzf "$ARCHIVE" | grep -q '^pbta/Cargo.toml$'; then
+if ! grep -Fxq 'pbta/Cargo.toml' <<<"$ARCHIVE_LIST"; then
   echo "ERROR: archive does not contain pbta/Cargo.toml" >&2
   exit 1
 fi

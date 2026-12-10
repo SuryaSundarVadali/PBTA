@@ -22,6 +22,7 @@ use chacha20poly1305::{
     XChaCha20Poly1305, XNonce,
 };
 use pbta_types::authorization::PBTA_PROTOCOL_VERSION;
+use pbta_types::{input_commitment_leaf_hash, input_commitment_root_from_leaf_hashes};
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use zeroize::Zeroizing;
@@ -45,13 +46,15 @@ const RECEIPT_PENDING: u8 = 0;
 const RECEIPT_ACCEPTED: u8 = 1;
 const RECEIPT_DENIED: u8 = 2;
 
-/// One party's private PolicyV1 inputs. These values are written only to a
-/// mode-0600, run-scoped MP-SPDZ input file; they are never command arguments.
-#[derive(Clone, Copy)]
+/// One party's private PolicyV1 inputs and PBTA-in-v1 salt. These values are
+/// written only to a mode-0600, run-scoped MP-SPDZ input file; they are never
+/// command arguments. `Zeroizing` clears the salt when this object is dropped.
+#[derive(Clone)]
 pub struct PrivatePolicyInput {
     pub capacity: i128,
     pub compliant: i128,
     pub risk: i128,
+    pub salt: Zeroizing<[u8; 32]>,
 }
 
 /// Local, signer-controlled execution configuration. Every signer must load
@@ -84,7 +87,14 @@ pub struct MpcGateConfig {
     /// Canonical serialized FROST Identifier expected for this MP-SPDZ party.
     /// This binds `party_id` to the local key package before any nonce is made.
     pub expected_frost_identifier: Vec<u8>,
+    /// Complete DKG-committed roster in strict lexicographic serialized-ID order.
+    /// PBTA-in-v1 leaf position `i` is defined by this exact roster position.
+    pub canonical_roster: Vec<Vec<u8>>,
     pub private_input: PrivatePolicyInput,
+    /// Public roster-ordered PBTA-in-v1 leaf hashes. Each signer independently
+    /// checks this manifest against the root in its authorization before
+    /// reserving a receipt or starting MPC.
+    pub input_commitment_leaf_hashes: Vec<B256>,
 }
 
 /// Initialization failures for the MASCOT authorization gate.
@@ -225,6 +235,40 @@ impl MpcLocalAuthorizationGate {
             return Err(AuthorizationGateError::IntegrityCheckFailed);
         }
 
+        // Validate the public leaf manifest locally against the exact
+        // authorization root before reserving a durable receipt. The MPC
+        // circuit independently recomputes every leaf from the private
+        // values and salts that it actually evaluates.
+        let manifest_root = input_commitment_root_from_leaf_hashes(
+            binding.input_precommit_context(),
+            &self.config.input_commitment_leaf_hashes,
+        )
+        .map_err(|_| AuthorizationGateError::IntegrityCheckFailed)?;
+        if manifest_root != binding.input_commitment_root() {
+            return Err(AuthorizationGateError::IntegrityCheckFailed);
+        }
+
+        // This local check detects a misconfigured party-to-roster mapping or
+        // stale private input early. It is defense in depth only; the same
+        // relation is enforced inside MASCOT to defeat input substitution
+        // between host-side validation and MPC input consumption.
+        let local_leaf = input_commitment_leaf_hash(
+            binding.input_precommit_context(),
+            self.config.party_id,
+            self.config.private_input.capacity as u64,
+            self.config.private_input.compliant as u8,
+            self.config.private_input.risk as u64,
+            &*self.config.private_input.salt,
+        );
+        if self
+            .config
+            .input_commitment_leaf_hashes
+            .get(usize::from(self.config.party_id))
+            != Some(&local_leaf)
+        {
+            return Err(AuthorizationGateError::IntegrityCheckFailed);
+        }
+
         let context_id = derive_mpc_context_id(binding);
         let receipt_context_id = derive_receipt_context_id(context_id, &self.config);
         match self
@@ -298,6 +342,27 @@ fn validate_config(config: &MpcGateConfig) -> Result<(), MpcGateInitError> {
             "invalid timeout or FROST identifier mapping",
         ));
     }
+    if config.canonical_roster.len() != usize::from(config.party_count)
+        || config
+            .canonical_roster
+            .iter()
+            .any(|identifier| identifier.len() != 32)
+        || config
+            .canonical_roster
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+        || config.canonical_roster.get(usize::from(config.party_id))
+            != Some(&config.expected_frost_identifier)
+    {
+        return Err(MpcGateInitError::InvalidConfiguration(
+            "party_id must map to its exact position in the strictly sorted DKG roster",
+        ));
+    }
+    if config.input_commitment_leaf_hashes.len() != usize::from(config.party_count) {
+        return Err(MpcGateInitError::InvalidConfiguration(
+            "PBTA-in-v1 manifest must contain exactly one leaf per MPC party",
+        ));
+    }
     if config.private_input.capacity < 0
         || config.private_input.capacity > 1_000_000_000
         || !(0..=1).contains(&config.private_input.compliant)
@@ -339,9 +404,26 @@ fn derive_receipt_context_id(mpc_context_id: B256, config: &MpcGateConfig) -> B2
     preimage.extend_from_slice(&config.party_id.to_be_bytes());
     preimage.push(u8::from(config.encrypted_transport));
     preimage.extend_from_slice(&config.expected_frost_identifier);
+    let mut roster_preimage =
+        Vec::with_capacity(b"PBTA-MPC-DKG-ROSTER-v1".len() + config.canonical_roster.len() * 34);
+    roster_preimage.extend_from_slice(b"PBTA-MPC-DKG-ROSTER-v1");
+    for identifier in &config.canonical_roster {
+        roster_preimage.extend_from_slice(&(identifier.len() as u16).to_be_bytes());
+        roster_preimage.extend_from_slice(identifier);
+    }
+    preimage.extend_from_slice(keccak256(roster_preimage).as_slice());
     preimage.extend_from_slice(&config.private_input.capacity.to_be_bytes());
     preimage.extend_from_slice(&config.private_input.compliant.to_be_bytes());
     preimage.extend_from_slice(&config.private_input.risk.to_be_bytes());
+    preimage.extend_from_slice(keccak256(&*config.private_input.salt).as_slice());
+    let mut manifest_preimage = Vec::with_capacity(
+        b"PBTA-MPC-INPUT-MANIFEST-v1".len() + config.input_commitment_leaf_hashes.len() * 32,
+    );
+    manifest_preimage.extend_from_slice(b"PBTA-MPC-INPUT-MANIFEST-v1");
+    for leaf in &config.input_commitment_leaf_hashes {
+        manifest_preimage.extend_from_slice(leaf.as_slice());
+    }
+    preimage.extend_from_slice(keccak256(manifest_preimage).as_slice());
     keccak256(preimage)
 }
 
@@ -671,6 +753,16 @@ trait MpcPartyExecutor {
     ) -> Result<bool, AuthorizationGateError>;
 }
 
+fn remove_private_input_environment(command: &mut Command) {
+    command.env_remove("PBTA_PRIVATE_INPUT_FILE");
+    for party in 0..16 {
+        command.env_remove(format!("PBTA_PRIVATE_CAPACITY_{party}"));
+        command.env_remove(format!("PBTA_PRIVATE_COMPLIANT_{party}"));
+        command.env_remove(format!("PBTA_PRIVATE_RISK_{party}"));
+        command.env_remove(format!("PBTA_PRIVATE_SALT_HEX_{party}"));
+    }
+}
+
 fn emit_bounded_diagnostic(label: &str, bytes: &[u8]) {
     const MAX_DIAGNOSTIC_BYTES: usize = 8 * 1024;
 
@@ -719,23 +811,34 @@ impl MpcPartyExecutor for ProcessMpcPartyExecutor {
     fn execute(
         &self,
         config: &MpcGateConfig,
-        _binding: &AuthorizationBinding,
+        binding: &AuthorizationBinding,
         context_id: B256,
     ) -> Result<bool, AuthorizationGateError> {
         let prepare_script = config.repository_root.join("mpc/scripts/prepare-policy.sh");
         let expected_policy_id = config.approved_policy_id.to_string();
 
         // Stage 1: validate and compile the exact context-specific MPC program.
-        let prepared = match Command::new("bash")
+        let mut prepare_command = Command::new("bash");
+        prepare_command
             .arg(&prepare_script)
             .arg(config.party_count.to_string())
             .arg(config.requested_amount.to_string())
             .arg(config.max_total_risk.to_string())
             .arg(context_id.to_string())
             .arg(expected_policy_id)
-            .env("MP_SPDZ_HOME", &config.mp_spdz_home)
-            .output()
-        {
+            .arg(binding.input_precommit_context().to_string())
+            .arg(binding.input_commitment_root().to_string())
+            .arg(
+                config
+                    .input_commitment_leaf_hashes
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+            .env("MP_SPDZ_HOME", &config.mp_spdz_home);
+        remove_private_input_environment(&mut prepare_command);
+        let prepared = match prepare_command.output() {
             Ok(output) => output,
             Err(error) => {
                 eprintln!(
@@ -775,9 +878,6 @@ impl MpcPartyExecutor for ProcessMpcPartyExecutor {
             &prepared_stdout,
             context_id,
             config.approved_policy_id,
-            config.party_count,
-            config.requested_amount,
-            config.max_total_risk,
         ) {
             Some(name) => name,
             None => {
@@ -812,7 +912,7 @@ impl MpcPartyExecutor for ProcessMpcPartyExecutor {
         let output_prefix = run_dir.join("Output");
         let input_path = run_dir.join(format!("Input-P{}-0", config.party_id));
 
-        write_private_input(&input_path, config.private_input).map_err(|error| {
+        write_private_input(&input_path, &config.private_input).map_err(|error| {
             eprintln!(
                 "[PBTA-MPC][party={}] failed to stage private MPC input: {}",
                 config.party_id, error
@@ -858,6 +958,7 @@ impl MpcPartyExecutor for ProcessMpcPartyExecutor {
             .arg(config.port_base.to_string())
             .arg("-h")
             .arg(&config.first_party_host);
+        remove_private_input_environment(&mut command);
 
         if config.encrypted_transport {
             command.arg("-e");
@@ -1046,11 +1147,25 @@ fn create_private_file(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-fn write_private_input(path: &Path, input: PrivatePolicyInput) -> std::io::Result<()> {
+fn write_private_input(path: &Path, input: &PrivatePolicyInput) -> std::io::Result<()> {
     let mut file = create_private_file(path)?;
+    let mut salt_limbs = Zeroizing::new([0u64; 4]);
+    for (index, chunk) in input.salt.chunks_exact(8).enumerate() {
+        salt_limbs[index] = u64::from_be_bytes(
+            chunk
+                .try_into()
+                .expect("chunks_exact(8) always yields eight bytes"),
+        );
+    }
     let line = Zeroizing::new(format!(
-        "{} {} {}\n",
-        input.capacity, input.compliant, input.risk
+        "{} {} {} {} {} {} {}\n",
+        input.capacity,
+        input.compliant,
+        input.risk,
+        salt_limbs[0],
+        salt_limbs[1],
+        salt_limbs[2],
+        salt_limbs[3],
     ));
     file.write_all(line.as_bytes())?;
     file.sync_all()
@@ -1083,30 +1198,35 @@ fn parse_prepared_program_name(
     output: &str,
     expected_context: B256,
     expected_policy_id: B256,
-    party_count: u16,
-    requested_amount: u64,
-    max_total_risk: u64,
 ) -> Option<String> {
     let mut policy_id = None;
     let mut context_id = None;
+    let mut config_id = None;
+    let mut source_name = None;
     let mut program_name = None;
     for line in output.lines() {
         let (key, value) = line.split_once('=')?;
         match key {
             "policy_id" => policy_id = Some(value.to_ascii_lowercase()),
             "context_id" => context_id = Some(value.to_ascii_lowercase()),
+            "config_id" => config_id = Some(value.to_ascii_lowercase()),
+            "source_name" => source_name = Some(value.to_string()),
             "program_name" => program_name = Some(value.to_string()),
             _ => {}
         }
     }
-    let expected_name_prefix = "pbta_policy-";
     let program_name = program_name?;
+    let config_id = config_id?;
+    let source_name = source_name?;
     let expected_context = expected_context.to_string().to_ascii_lowercase();
     let expected_policy_id = expected_policy_id.to_string().to_ascii_lowercase();
-    let expected_program_name =
-        format!("pbta_policy-{party_count}-{requested_amount}-{max_total_risk}-{expected_context}");
-    if !program_name.starts_with(expected_name_prefix)
-        || program_name != expected_program_name
+    let source_prefix = "pbta_policy_in_v1_";
+    let source_suffix = source_name.strip_prefix(source_prefix)?;
+    if config_id.len() != 64
+        || !config_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || source_suffix.len() != 16
+        || !source_suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || program_name != format!("{source_name}-{config_id}")
         || context_id.as_deref() != Some(expected_context.as_str())
         || policy_id.as_deref() != Some(expected_policy_id.as_str())
     {
@@ -1192,7 +1312,16 @@ mod tests {
         }
     }
 
+    fn test_frost_identifier(value: u8) -> Vec<u8> {
+        let mut identifier = vec![0u8; 32];
+        identifier[31] = value;
+        identifier
+    }
+
     fn test_config() -> MpcGateConfig {
+        let authorization = test_authorization();
+        let precommit_context = pbta_types::derive_input_precommit_context(&authorization);
+        let input_commitment_leaf_hashes = test_leaf_hashes(precommit_context);
         MpcGateConfig {
             repository_root: PathBuf::from("/unused"),
             mp_spdz_home: PathBuf::from("/unused"),
@@ -1211,17 +1340,24 @@ mod tests {
             expected_action_hash: B256::from([0x22; 32]),
             expected_group_key_id: B256::ZERO,
             expected_epoch: 1,
-            expected_frost_identifier: vec![1, 2, 3],
+            expected_frost_identifier: test_frost_identifier(1),
+            canonical_roster: vec![
+                test_frost_identifier(1),
+                test_frost_identifier(2),
+                test_frost_identifier(3),
+            ],
             private_input: PrivatePolicyInput {
                 capacity: 10,
                 compliant: 1,
                 risk: 2,
+                salt: Zeroizing::new([0x11; 32]),
             },
+            input_commitment_leaf_hashes,
         }
     }
 
     fn test_authorization() -> AuthorizationV1 {
-        AuthorizationV1 {
+        let mut authorization = AuthorizationV1 {
             protocol_version: 1,
             chain_id: U256::from(31337_u64),
             executor_contract: Address::ZERO,
@@ -1231,11 +1367,25 @@ mod tests {
             step_index: 0,
             action_hash: B256::from([0x22; 32]),
             policy_id: B256::from([0x44; 32]),
-            input_commitment_root: B256::from([0x55; 32]),
+            input_commitment_root: B256::ZERO,
             session_id: B256::from([0x66; 32]),
             expected_state_version: 0,
             expiry: 4_000_000_000,
-        }
+        };
+        let precommit_context = pbta_types::derive_input_precommit_context(&authorization);
+        let leaves = test_leaf_hashes(precommit_context);
+        authorization.input_commitment_root =
+            input_commitment_root_from_leaf_hashes(precommit_context, &leaves)
+                .expect("test manifest has a valid party count");
+        authorization
+    }
+
+    fn test_leaf_hashes(precommit_context: B256) -> Vec<B256> {
+        vec![
+            input_commitment_leaf_hash(precommit_context, 0, 10, 1, 2, &[0x11; 32]),
+            input_commitment_leaf_hash(precommit_context, 1, 20, 1, 3, &[0x22; 32]),
+            input_commitment_leaf_hash(precommit_context, 2, 30, 1, 4, &[0x33; 32]),
+        ]
     }
 
     fn test_directory(label: &str) -> PathBuf {
@@ -1257,12 +1407,132 @@ mod tests {
     }
 
     fn test_gate(path: &Path, executor: FakeExecutor) -> MpcLocalAuthorizationGate {
+        test_gate_with_config(path, test_config(), executor)
+    }
+
+    fn test_gate_with_config(
+        path: &Path,
+        config: MpcGateConfig,
+        executor: FakeExecutor,
+    ) -> MpcLocalAuthorizationGate {
         MpcLocalAuthorizationGate {
-            config: test_config(),
+            config,
             receipts: MpcReceiptStore::open(path, Zeroizing::new([0xA5; 32]))
                 .expect("receipt store"),
             executor: Box::new(executor),
         }
+    }
+
+    #[test]
+    fn validate_config_rejects_noncanonical_dkg_roster_order() {
+        let mut config = test_config();
+        config.canonical_roster.swap(0, 1);
+        assert!(matches!(
+            validate_config(&config),
+            Err(MpcGateInitError::InvalidConfiguration(
+                "party_id must map to its exact position in the strictly sorted DKG roster"
+            ))
+        ));
+    }
+
+    #[test]
+    fn validate_config_rejects_local_identifier_at_wrong_roster_position() {
+        let mut config = test_config();
+        config.party_id = 1;
+        assert!(matches!(
+            validate_config(&config),
+            Err(MpcGateInitError::InvalidConfiguration(
+                "party_id must map to its exact position in the strictly sorted DKG roster"
+            ))
+        ));
+    }
+
+    #[test]
+    fn prepared_program_name_must_bind_policy_context_and_content_ids() {
+        let context = B256::from([0xA1; 32]);
+        let policy = B256::from([0xB2; 32]);
+        let config_id = "c".repeat(64);
+        let source_name = format!("pbta_policy_in_v1_{}", "d".repeat(16));
+        let output = format!(
+            "policy_id={policy}\ncontext_id={context}\nconfig_id={config_id}\nsource_name={source_name}\nprogram_name={source_name}-{config_id}\n"
+        );
+        assert_eq!(
+            parse_prepared_program_name(&output, context, policy),
+            Some(format!("{source_name}-{config_id}"))
+        );
+        let changed_config_id = output.replacen(
+            &format!("config_id={config_id}\n"),
+            &format!("config_id={}\n", "e".repeat(64)),
+            1,
+        );
+        assert!(parse_prepared_program_name(&changed_config_id, context, policy).is_none());
+
+        let changed_program_name = output.replacen(
+            &format!("program_name={source_name}-{config_id}"),
+            &format!("program_name={source_name}-{}", "e".repeat(64)),
+            1,
+        );
+        assert!(parse_prepared_program_name(&changed_program_name, context, policy).is_none());
+    }
+
+    #[test]
+    fn invalid_leaf_manifest_is_rejected_before_receipt_reservation() {
+        let directory = test_directory("invalid-manifest");
+        let path = directory.join("receipt.sqlite3");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut config = test_config();
+        config.input_commitment_leaf_hashes[1] = B256::from([0x99; 32]);
+        let gate = test_gate_with_config(
+            &path,
+            config,
+            FakeExecutor {
+                calls: Arc::clone(&calls),
+                decision: Ok(true),
+            },
+        );
+        let binding = AuthorizationBinding::from_authorization(&test_authorization());
+        assert!(matches!(
+            gate.verify_approval(&binding, &test_frost_identifier(1)),
+            Err(AuthorizationGateError::IntegrityCheckFailed)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let receipt_count: i64 = gate
+            .receipts
+            .connection
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM pbta_mpc_receipts", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(receipt_count, 0);
+        drop(gate);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn local_private_input_must_match_its_roster_leaf_before_mpc() {
+        let directory = test_directory("local-leaf-mismatch");
+        let path = directory.join("receipt.sqlite3");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut config = test_config();
+        config.private_input.salt = Zeroizing::new([0xFE; 32]);
+        let gate = test_gate_with_config(
+            &path,
+            config,
+            FakeExecutor {
+                calls: Arc::clone(&calls),
+                decision: Ok(true),
+            },
+        );
+        let binding = AuthorizationBinding::from_authorization(&test_authorization());
+        assert!(matches!(
+            gate.verify_approval(&binding, &test_frost_identifier(1)),
+            Err(AuthorizationGateError::IntegrityCheckFailed)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(gate);
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -1280,10 +1550,10 @@ mod tests {
                     decision: Ok(true),
                 },
             );
-            gate.verify_approval(&binding, &[1, 2, 3])
+            gate.verify_approval(&binding, &test_frost_identifier(1))
                 .expect("accepted");
             // This is the second signer-gate check in FROST round two.
-            gate.verify_approval(&binding, &[1, 2, 3])
+            gate.verify_approval(&binding, &test_frost_identifier(1))
                 .expect("cached accepted receipt");
         }
         // A new gate/store instance models the signer restarting between FROST rounds.
@@ -1295,7 +1565,7 @@ mod tests {
             },
         );
         reopened
-            .verify_approval(&binding, &[1, 2, 3])
+            .verify_approval(&binding, &test_frost_identifier(1))
             .expect("durable accepted receipt");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         drop(reopened);
@@ -1368,7 +1638,7 @@ mod tests {
         );
         let binding = AuthorizationBinding::from_authorization(&test_authorization());
         assert!(matches!(
-            gate.verify_approval(&binding, &[9, 9, 9]),
+            gate.verify_approval(&binding, &[0xFF; 32]),
             Err(AuthorizationGateError::IntegrityCheckFailed)
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -1391,12 +1661,12 @@ mod tests {
             },
         );
         assert!(matches!(
-            gate.verify_approval(&binding, &[1, 2, 3]),
+            gate.verify_approval(&binding, &test_frost_identifier(1)),
             Err(AuthorizationGateError::Unavailable)
         ));
         // An uncertain result remains PENDING and cannot launch another run.
         assert!(matches!(
-            gate.verify_approval(&binding, &[1, 2, 3]),
+            gate.verify_approval(&binding, &test_frost_identifier(1)),
             Err(AuthorizationGateError::Unavailable)
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1419,11 +1689,11 @@ mod tests {
             },
         );
         assert!(matches!(
-            gate.verify_approval(&binding, &[1, 2, 3]),
+            gate.verify_approval(&binding, &test_frost_identifier(1)),
             Err(AuthorizationGateError::Denied)
         ));
         assert!(matches!(
-            gate.verify_approval(&binding, &[1, 2, 3]),
+            gate.verify_approval(&binding, &test_frost_identifier(1)),
             Err(AuthorizationGateError::Denied)
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1447,35 +1717,50 @@ mod tests {
         let mut auth = test_authorization();
         auth.chain_id = U256::from(1_u64);
         assert!(matches!(
-            gate.verify_approval(&AuthorizationBinding::from_authorization(&auth), &[1, 2, 3]),
+            gate.verify_approval(
+                &AuthorizationBinding::from_authorization(&auth),
+                &test_frost_identifier(1)
+            ),
             Err(AuthorizationGateError::IntegrityCheckFailed)
         ));
 
         auth = test_authorization();
         auth.executor_contract = Address::from([0x01; 20]);
         assert!(matches!(
-            gate.verify_approval(&AuthorizationBinding::from_authorization(&auth), &[1, 2, 3]),
+            gate.verify_approval(
+                &AuthorizationBinding::from_authorization(&auth),
+                &test_frost_identifier(1)
+            ),
             Err(AuthorizationGateError::IntegrityCheckFailed)
         ));
 
         auth = test_authorization();
         auth.action_hash = B256::from([0x23; 32]);
         assert!(matches!(
-            gate.verify_approval(&AuthorizationBinding::from_authorization(&auth), &[1, 2, 3]),
+            gate.verify_approval(
+                &AuthorizationBinding::from_authorization(&auth),
+                &test_frost_identifier(1)
+            ),
             Err(AuthorizationGateError::IntegrityCheckFailed)
         ));
 
         auth = test_authorization();
         auth.group_key_id = B256::from([0x33; 32]);
         assert!(matches!(
-            gate.verify_approval(&AuthorizationBinding::from_authorization(&auth), &[1, 2, 3]),
+            gate.verify_approval(
+                &AuthorizationBinding::from_authorization(&auth),
+                &test_frost_identifier(1)
+            ),
             Err(AuthorizationGateError::IntegrityCheckFailed)
         ));
 
         auth = test_authorization();
         auth.epoch = 2;
         assert!(matches!(
-            gate.verify_approval(&AuthorizationBinding::from_authorization(&auth), &[1, 2, 3]),
+            gate.verify_approval(
+                &AuthorizationBinding::from_authorization(&auth),
+                &test_frost_identifier(1)
+            ),
             Err(AuthorizationGateError::IntegrityCheckFailed)
         ));
 
@@ -1500,14 +1785,20 @@ mod tests {
         let mut auth = test_authorization();
         auth.protocol_version = PBTA_PROTOCOL_VERSION + 1;
         assert!(matches!(
-            gate.verify_approval(&AuthorizationBinding::from_authorization(&auth), &[1, 2, 3]),
+            gate.verify_approval(
+                &AuthorizationBinding::from_authorization(&auth),
+                &test_frost_identifier(1)
+            ),
             Err(AuthorizationGateError::IntegrityCheckFailed)
         ));
 
         auth = test_authorization();
         auth.expiry = 1;
         assert!(matches!(
-            gate.verify_approval(&AuthorizationBinding::from_authorization(&auth), &[1, 2, 3]),
+            gate.verify_approval(
+                &AuthorizationBinding::from_authorization(&auth),
+                &test_frost_identifier(1)
+            ),
             Err(AuthorizationGateError::IntegrityCheckFailed)
         ));
 
@@ -1530,13 +1821,13 @@ mod tests {
         );
         let auth = test_authorization();
         let original = AuthorizationBinding::from_authorization(&auth);
-        gate.verify_approval(&original, &[1, 2, 3])
+        gate.verify_approval(&original, &test_frost_identifier(1))
             .expect("first context accepted");
         let mut changed = auth;
         changed.input_commitment_root = B256::from([0x99; 32]);
         let changed_binding = AuthorizationBinding::from_authorization(&changed);
         assert!(matches!(
-            gate.verify_approval(&changed_binding, &[1, 2, 3]),
+            gate.verify_approval(&changed_binding, &test_frost_identifier(1)),
             Err(AuthorizationGateError::IntegrityCheckFailed)
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);

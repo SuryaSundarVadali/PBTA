@@ -534,7 +534,7 @@ The following items must be resolved before the corresponding implementation or 
 2. **FROST library and DKG:** pin the exact library release, commit, ciphersuite, and DKG method. Map the implemented scheme to the precise security result used by the paper; do not assume that a library's DKG automatically inherits a theorem proved for another key-generation setting.
 3. **Group key identifier:** freeze the canonical participant mapping and exact deterministic derivation of `group_key_id`.
 4. **Policy identifier:** freeze the policy metadata and exact deterministic derivation of `policy_id` in `spec/policy.md`.
-5. **Input commitments:** specify the exact commitment and Merkle construction, and decide whether openings are checked inside MPC or by another sound consistency proof. If the implementation does not perform the claimed binding, narrow the protocol and paper claims accordingly.
+5. **Input commitments:** the canonical `PBTA-in-v1` byte encoding and Merkle construction are specified in `spec/encoding.md`. The source now includes signer-side manifest/local-opening checks and MASCOT leaf recomputation over the same secret variables consumed by PolicyV1. Integrated MASCOT substitution testing and signer/receipt adversarial validation remain required before claiming the property is established.
 6. **Workflow commitment:** define workflow-leaf encoding, membership proof format, ordering, and padding.
 7. **Workflow state:** define the executor's current-step and state-version storage model, including how it is initialized and advanced.
 8. **Signer persistence:** define the durable nonce and state store, crash-recovery behavior, and rollback limitations.
@@ -556,8 +556,8 @@ These are tracked dependencies. They must not be represented as completed implem
 | Authorization-level replay requirements | Drafted |
 | Workflow-level replay requirements | Drafted |
 | Group key ID derivation | Open — to be frozen with FROST/DKG configuration |
-| Policy ID derivation | Open — to be frozen in `spec/policy.md` |
-| Input commitment and Merkle format | Open — to be frozen in `spec/encoding.md` |
+| Policy ID derivation | Specified in `spec/policy.md`; the derived value is source/build-configuration dependent |
+| PBTA-in-v1 input commitment and Merkle format | Specified in `spec/encoding.md`; in-MPC enforcement is implemented in source, with integrated validation pending |
 | Workflow commitment and proof format | Open — to be specified |
 | Rust implementation | Not started |
 | Solidity implementation | Not started |
@@ -568,4 +568,4 @@ These are tracked dependencies. They must not be represented as completed implem
 
 ### 11.1 Freeze Condition
 
-`AuthorizationV1` may be frozen for implementation once the field order, action-hash construction, `PBTA-v1` preimage format, ABI encoding, and the open identifier/commitment interfaces have been reviewed and agreed. A specification freeze does not mean that the implementation, on-chain FROST verifier, MPC commitment binding, or security proof is complete.
+`AuthorizationV1` may be frozen for implementation once the field order, action-hash construction, `PBTA-v1` preimage format, ABI encoding, and remaining identifier interfaces have been reviewed and agreed. The private-input commitment encoding is specified separately in `spec/encoding.md`. A specification freeze does not mean that the implementation, on-chain FROST verifier, MPC commitment binding, or security proof is complete.

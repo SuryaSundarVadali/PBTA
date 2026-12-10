@@ -1,7 +1,14 @@
-# PBTA PolicyV1: bounded private capacity/compliance/risk evaluation.
-# Compile with the pinned MASCOT engine and the PolicyV1 field prime.
+# PBTA PolicyV1: bounded private capacity/compliance/risk evaluation with
+# PBTA-in-v1 commitment-opening enforcement.
+# Compile with the pinned MASCOT engine, the PolicyV1 field prime, and -Y.
+
+import hashlib
+import json
+import os
 
 from Compiler.types import sint
+from Compiler.GC.types import sbit, sbitvec
+from Compiler.circuit import sha256
 from Compiler.library import print_ln_to
 
 FIELD_BITS = 127
@@ -9,44 +16,146 @@ MAX_CAPACITY_PER_PARTY = 1_000_000_000
 MAX_RISK_PER_PARTY = 10_000
 MAX_PARTIES = 16
 
-# program.args[0] is the program name. Remaining values are public compile-time args.
-n_parties = int(program.args[1])
-requested_amount = int(program.args[2])
-max_total_risk = int(program.args[3])
-context_id = program.args[4].lower()
+# MP-SPDZ appends positional compile arguments to program filenames. Pass only
+# a short SHA-256 config identifier and load the public request/manifest from
+# the canonical Public-Input directory at compile time.
+config_id = program.args[1].lower()
+assert len(config_id) == 64
+assert all(character in "0123456789abcdef" for character in config_id)
+config_path = os.path.join(
+    "Programs", "Public-Input", "pbta_policy_config_" + config_id + ".json"
+)
+with open(config_path, "rb") as config_file:
+    config_bytes = config_file.read()
+# The compile-time request config is content-addressed. Reject a modified or
+# substituted file even if it is placed under an expected config identifier.
+assert hashlib.sha256(config_bytes).hexdigest() == config_id
+public_config = json.loads(config_bytes.decode("utf-8"))
+
+for required_integer in ("party_count", "requested_amount", "max_total_risk"):
+    assert type(public_config[required_integer]) is int
+for required_string in (
+    "context_id",
+    "precommit_context",
+    "input_commitment_root",
+    "policy_id",
+):
+    assert isinstance(public_config[required_string], str)
+n_parties = public_config["party_count"]
+requested_amount = public_config["requested_amount"]
+max_total_risk = public_config["max_total_risk"]
+context_id = public_config["context_id"].lower()
+precommit_context_hex = public_config["precommit_context"].lower()
+input_commitment_root_hex = public_config["input_commitment_root"].lower()
+policy_id_hex = public_config["policy_id"].lower()
+leaf_hashes = public_config["leaf_hashes"]
+assert isinstance(leaf_hashes, list) and all(isinstance(value, str) for value in leaf_hashes)
+leaf_hashes_hex = [value.lower() for value in leaf_hashes]
+
+LEAF_TAG = b"PBTA-in-v1/leaf"
+PAD_TAG = b"PBTA-in-v1/pad"
+NODE_TAG = b"PBTA-in-v1/node"
+ROOT_TAG = b"PBTA-in-v1/root"
+
+
+def require_b256(value, label):
+    assert len(value) == 66 and value.startswith("0x")
+    assert all(character in "0123456789abcdef" for character in value[2:]), label
+
+
+def sha256_clear(data):
+    return hashlib.sha256(data).digest()
+
+
+def public_manifest_root(context_hex, leaves_hex, party_count):
+    context = bytes.fromhex(context_hex[2:])
+    level = [bytes.fromhex(value[2:]) for value in leaves_hex]
+    width = 1 << (party_count - 1).bit_length()
+    for index in range(party_count, width):
+        level.append(sha256_clear(PAD_TAG + context + index.to_bytes(2, "big")))
+    while len(level) > 1:
+        level = [
+            sha256_clear(NODE_TAG + level[index] + level[index + 1])
+            for index in range(0, len(level), 2)
+        ]
+    return sha256_clear(ROOT_TAG + context + party_count.to_bytes(2, "big") + level[0]).hex()
+
 
 assert 2 <= n_parties <= MAX_PARTIES
 assert 1 <= requested_amount <= n_parties * MAX_CAPACITY_PER_PARTY
 assert 0 <= max_total_risk <= n_parties * MAX_RISK_PER_PARTY
-assert len(context_id) == 66 and context_id.startswith("0x")
-assert all(c in "0123456789abcdef" for c in context_id[2:])
+require_b256(context_id, "invalid MPC context ID")
+require_b256(precommit_context_hex, "invalid PBTA-in-v1 precommit context")
+require_b256(input_commitment_root_hex, "invalid PBTA-in-v1 root")
+require_b256(policy_id_hex, "invalid policy ID")
+assert len(leaf_hashes_hex) == n_parties
+for leaf_hash_hex in leaf_hashes_hex:
+    require_b256(leaf_hash_hex, "invalid PBTA-in-v1 leaf hash")
 
-# All aggregate comparisons use 64 bits. Private inputs are first checked
-# against the complete 127-bit prime-field representation below.
+# The public manifest must reconstruct the exact root supplied by the local
+# signer. Each signer performs this check against its full AuthorizationV1
+# before receipt reservation; this compile-time check also prevents the MPC
+# parties from executing with a malformed or differently ordered manifest.
+assert public_manifest_root(
+    precommit_context_hex, leaf_hashes_hex, n_parties
+) == input_commitment_root_hex[2:]
+
 program.set_bit_length(64)
 
 
 def high_bits_are_zero(bits, first_forbidden_bit):
-    """Return a secret arithmetic bit that is 1 iff all selected bits are zero."""
+    """Return a secret arithmetic bit that is 1 iff selected bits are zero."""
     valid = sint(1)
     for bit in bits[first_forbidden_bit:]:
         valid *= 1 - sint(bit)
     return valid
 
 
+def unsigned_integer_bits(value, width):
+    """Convert a secret arithmetic integer to big-endian bit order."""
+    return list(reversed(sbitvec(value, width, 64).v))
+
+
+def secret_digest_matches_public_hex(secret_digest, expected_hex):
+    """Return a secret bit for equality without opening the digest."""
+    expected_bytes = bytes.fromhex(expected_hex[2:])
+    expected_bits = [
+        (byte >> (7 - bit_index)) & 1
+        for byte in expected_bytes
+        for bit_index in range(8)
+    ]
+    # Compiler.circuit.sha256() returns the 256-bit state in reverse bit
+    # order (the same convention that print_reg renders as conventional hex).
+    # Compare against that internal representation without revealing the digest.
+    expected_bits.reverse()
+    assert len(secret_digest.v) == 256 and len(expected_bits) == 256
+    matches = sbit(1)
+    for actual_bit, expected_bit in zip(secret_digest.v, expected_bits):
+        matches = matches & (actual_bit if expected_bit else ~actual_bit)
+    return matches
+
+
+precommit_context_bits = sbitvec.from_hex(precommit_context_hex[2:], reverse=False).v
+leaf_tag_bits = sbitvec.from_hex(LEAF_TAG.hex(), reverse=False).v
+
+# The output decision remains secret until it is revealed locally to each MPC
+# participant. Commitment digests and private values are never opened.
 total_capacity = sint(0)
 total_risk = sint(0)
 all_inputs_valid = sint(1)
 all_parties_compliant = sint(1)
+all_commitments_match = sbit(1)
 
 for party in range(n_parties):
-    # Private input order is capacity, compliance flag, risk.
+    # Private input order is capacity, compliance, risk, then four uint64
+    # big-endian limbs representing the party's 32-byte PBTA-in-v1 salt.
     capacity = sint.get_input_from(party)
     compliance_flag = sint.get_input_from(party)
     risk_score = sint.get_input_from(party)
+    salt_limbs = [sint.get_input_from(party) for _ in range(4)]
 
-    # Full-field bit decomposition avoids applying 64-bit comparisons to an
-    # unchecked field element. Only low policy-width bits are reconstructed.
+    # Full-field decomposition prevents unchecked arithmetic values from
+    # entering PolicyV1's narrower comparisons.
     capacity_bits = capacity.bit_decompose(FIELD_BITS)
     capacity_low = sint.bit_compose(capacity_bits[:30])
     capacity_valid = high_bits_are_zero(capacity_bits, 30)
@@ -61,21 +170,48 @@ for party in range(n_parties):
     risk_valid = high_bits_are_zero(risk_bits, 14)
     risk_valid *= risk_low <= MAX_RISK_PER_PARTY
 
-    all_inputs_valid *= capacity_valid * compliance_valid * risk_valid
+    # Every salt limb has one canonical uint64 representation. Values with
+    # nonzero field bits above bit 63 are rejected rather than truncated.
+    salt_valid = sint(1)
+    for salt_limb in salt_limbs:
+        salt_limb_bits = salt_limb.bit_decompose(FIELD_BITS)
+        salt_valid *= high_bits_are_zero(salt_limb_bits, 64)
+
+    all_inputs_valid *= capacity_valid * compliance_valid * risk_valid * salt_valid
     all_parties_compliant *= compliance_valid * compliance_value
 
-    # Mask invalid values before aggregation. This keeps the arithmetic bounds
-    # small even when a party supplies an out-of-range field element.
+    # The exact same secret variables used above by PolicyV1 are serialized
+    # into the PBTA-in-v1 leaf and hashed inside MASCOT.
+    party_index_bits = sbitvec.from_hex("%04x" % party, reverse=False).v
+    private_field_bits = (
+        unsigned_integer_bits(capacity, 64)
+        + unsigned_integer_bits(compliance_flag, 8)
+        + unsigned_integer_bits(risk_score, 64)
+        + sum((unsigned_integer_bits(limb, 64) for limb in salt_limbs), [])
+    )
+    secret_leaf_digest = sha256(
+        sbitvec.from_vec(
+            leaf_tag_bits
+            + precommit_context_bits
+            + party_index_bits
+            + private_field_bits
+        )
+    )
+    all_commitments_match = all_commitments_match & secret_digest_matches_public_hex(
+        secret_leaf_digest, leaf_hashes_hex[party]
+    )
+
+    # Mask invalid policy values before aggregate arithmetic.
     total_capacity += capacity_valid * capacity_low
     total_risk += risk_valid * risk_low
 
-accepted = all_inputs_valid
+commitment_valid = sint.bit_compose([all_commitments_match])
+accepted = all_inputs_valid * commitment_valid
 accepted *= all_parties_compliant
 accepted *= total_capacity >= requested_amount
 accepted *= total_risk <= max_total_risk
 
-# Every computing party gets its own local Boolean. The decision and private
-# inputs are not broadcast to the coordinator or other parties.
+# Every computing party receives only its own Boolean decision.
 for party in range(n_parties):
     print_ln_to(
         party,

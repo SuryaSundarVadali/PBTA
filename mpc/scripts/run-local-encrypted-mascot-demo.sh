@@ -27,9 +27,8 @@ run_case() {
   local label="$1"
   local limit="$2"
   local expected="$3"
-  local session input_root state_dir log_file
+  local session state_dir log_file
   session="0x$(openssl rand -hex 32)"
-  input_root="0x$(openssl rand -hex 32)"
   state_dir="$STATE_ROOT/$label"
   log_file="$STATE_ROOT/$label.log"
   mkdir -p "$state_dir"
@@ -39,7 +38,7 @@ run_case() {
   PBTA_MPC_ENCRYPTED_TRANSPORT=1 \
     cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p pbta-signer \
       --example mpc_gate_local_demo -- \
-      1000000000 "$limit" "$session" "$input_root" \
+      1000000000 "$limit" "$session" \
       "$state_dir" "$KEY_DIR" "$MP_SPDZ_HOME" 2>&1 | tee "$log_file"
   grep -q "^accepted=${expected}$" "$log_file" || {
     echo "ERROR: $label case did not produce accepted=$expected" >&2

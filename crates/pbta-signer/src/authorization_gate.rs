@@ -4,7 +4,7 @@
 
 use alloy_primitives::{Address, B256, U256};
 use frost_secp256k1 as frost;
-use pbta_types::{authorization_digest, AuthorizationV1};
+use pbta_types::{authorization_digest, derive_input_precommit_context, AuthorizationV1};
 
 use crate::nonce_store::{NonceStore, NonceStoreError};
 
@@ -18,6 +18,7 @@ pub struct AuthorizationBinding {
     epoch: u64,
     policy_id: B256,
     input_commitment_root: B256,
+    input_precommit_context: B256,
     session_id: B256,
     protocol_version: u16,
     action_hash: B256,
@@ -34,6 +35,7 @@ impl AuthorizationBinding {
             epoch: auth.epoch,
             policy_id: auth.policy_id,
             input_commitment_root: auth.input_commitment_root,
+            input_precommit_context: derive_input_precommit_context(auth),
             session_id: auth.session_id,
             protocol_version: auth.protocol_version,
             action_hash: auth.action_hash,
@@ -67,6 +69,12 @@ impl AuthorizationBinding {
 
     pub fn input_commitment_root(&self) -> B256 {
         self.input_commitment_root
+    }
+
+    /// Root-independent PBTA-in-v1 context derived from the complete
+    /// authorization with `input_commitment_root` set to zero.
+    pub fn input_precommit_context(&self) -> B256 {
+        self.input_precommit_context
     }
 
     pub fn session_id(&self) -> B256 {

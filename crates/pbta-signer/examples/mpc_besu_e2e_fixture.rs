@@ -27,7 +27,11 @@ use pbta_signer::{
     DkgRound2Envelope, LocalAuthorizationGate, MpcGateConfig, MpcLocalAuthorizationGate,
     NonceStore, PrivatePolicyInput,
 };
-use pbta_types::{authorization_digest, AuthorizationV1};
+use pbta_types::{
+    authorization_digest, derive_input_precommit_context, input_commitment_leaf_hash,
+    input_commitment_root_from_leaf_hashes, AuthorizationV1,
+};
+use zeroize::Zeroizing;
 
 type DkgOutputs = BTreeMap<frost::Identifier, DkgOutput>;
 type DemoDkgFixture = (DkgOutputs, Vec<frost::Identifier>);
@@ -263,6 +267,8 @@ fn make_gate_config(
     identifier: frost::Identifier,
     authorization: &AuthorizationV1,
     private_input: PrivatePolicyInput,
+    input_commitment_leaf_hashes: &[B256],
+    canonical_roster: &[Vec<u8>],
 ) -> MpcGateConfig {
     let party_state = params.state_dir.join(format!("party-{party_id}"));
     MpcGateConfig {
@@ -284,16 +290,47 @@ fn make_gate_config(
         expected_group_key_id: authorization.group_key_id,
         expected_epoch: authorization.epoch,
         expected_frost_identifier: identifier.serialize(),
+        canonical_roster: canonical_roster.to_vec(),
         private_input,
+        input_commitment_leaf_hashes: input_commitment_leaf_hashes.to_vec(),
     }
 }
 
 fn run_three_party_mpc_preflight(
     authorization: &AuthorizationV1,
     participants: &[frost::Identifier],
-    private_inputs: [PrivatePolicyInput; 3],
+    private_inputs: &[PrivatePolicyInput; 3],
     params: &MpcDemoParams<'_>,
 ) -> Result<bool, Box<dyn Error>> {
+    let precommit_context = derive_input_precommit_context(authorization);
+    let input_commitment_leaf_hashes = private_inputs
+        .iter()
+        .enumerate()
+        .map(|(party_index, input)| {
+            input_commitment_leaf_hash(
+                precommit_context,
+                party_index as u16,
+                input.capacity as u64,
+                input.compliant as u8,
+                input.risk as u64,
+                &*input.salt,
+            )
+        })
+        .collect::<Vec<_>>();
+    if input_commitment_root_from_leaf_hashes(precommit_context, &input_commitment_leaf_hashes)?
+        != authorization.input_commitment_root
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "fixture inputs do not open to AuthorizationV1 root",
+        )
+        .into());
+    }
+
+    let canonical_roster = participants
+        .iter()
+        .map(|identifier| identifier.serialize())
+        .collect::<Vec<_>>();
     let mut handles = Vec::with_capacity(3);
 
     for (index, identifier) in participants.iter().copied().enumerate() {
@@ -315,7 +352,9 @@ fn run_three_party_mpc_preflight(
             party_id,
             identifier,
             authorization,
-            private_inputs[index],
+            private_inputs[index].clone(),
+            &input_commitment_leaf_hashes,
+            &canonical_roster,
         );
         let expected_identifier = identifier.serialize();
         let party_authorization = authorization.clone();
@@ -421,11 +460,32 @@ fn main() -> Result<(), Box<dyn Error>> {
         ]
         .concat(),
     );
-    // The M7 receipt binds this root, but M6/M7 do not yet prove that private
-    // input values open to the protocol's input commitment tree.
-    let input_root = keccak256(b"PBTA-M8-local-demo-input-root-placeholder");
+    let mut salts = [[0u8; 32]; 3];
+    for salt in &mut salts {
+        rand::rngs::OsRng.fill_bytes(salt);
+    }
+    let private_inputs = [
+        PrivatePolicyInput {
+            capacity: 500_000_000,
+            compliant: 1,
+            risk: 40,
+            salt: Zeroizing::new(salts[0]),
+        },
+        PrivatePolicyInput {
+            capacity: 400_000_000,
+            compliant: 1,
+            risk: 30,
+            salt: Zeroizing::new(salts[1]),
+        },
+        PrivatePolicyInput {
+            capacity: 300_000_000,
+            compliant: 1,
+            risk: 20,
+            salt: Zeroizing::new(salts[2]),
+        },
+    ];
 
-    let authorization = AuthorizationV1 {
+    let mut authorization = AuthorizationV1 {
         protocol_version: 1,
         chain_id,
         executor_contract: executor,
@@ -435,30 +495,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         step_index: 0,
         action_hash,
         policy_id,
-        input_commitment_root: input_root,
+        input_commitment_root: B256::ZERO,
         session_id,
         expected_state_version: 0,
         expiry,
     };
+    let precommit_context = derive_input_precommit_context(&authorization);
+    let input_commitment_leaf_hashes = private_inputs
+        .iter()
+        .enumerate()
+        .map(|(party_index, input)| {
+            input_commitment_leaf_hash(
+                precommit_context,
+                party_index as u16,
+                input.capacity as u64,
+                input.compliant as u8,
+                input.risk as u64,
+                &*input.salt,
+            )
+        })
+        .collect::<Vec<_>>();
+    authorization.input_commitment_root =
+        input_commitment_root_from_leaf_hashes(precommit_context, &input_commitment_leaf_hashes)?;
     let digest = authorization_digest(&authorization);
-
-    let private_inputs = [
-        PrivatePolicyInput {
-            capacity: 500_000_000,
-            compliant: 1,
-            risk: 40,
-        },
-        PrivatePolicyInput {
-            capacity: 400_000_000,
-            compliant: 1,
-            risk: 30,
-        },
-        PrivatePolicyInput {
-            capacity: 300_000_000,
-            compliant: 1,
-            risk: 20,
-        },
-    ];
 
     // All three MPC parties must finish their signer-local checks. This
     // preflight does not create FROST nonces; denied requests stop here.
@@ -474,7 +533,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mpc_accepted = run_three_party_mpc_preflight(
         &authorization,
         &participant_ids,
-        private_inputs,
+        &private_inputs,
         &mpc_params,
     )?;
     if !mpc_accepted {
@@ -488,6 +547,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     // parties approve, but only participants 1 and 2 create FROST nonces and
     // release signature shares. Their begin/complete calls reuse each local
     // ACCEPTED receipt instead of rerunning MASCOT.
+    let canonical_roster = participant_ids
+        .iter()
+        .map(|identifier| identifier.serialize())
+        .collect::<Vec<_>>();
     let signing_participants = &participant_ids[..2];
     let mut signer_states = Vec::with_capacity(2);
     let mut commitments = BTreeMap::new();
@@ -507,7 +570,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             party_id,
             participant,
             &authorization,
-            private_inputs[index],
+            private_inputs[index].clone(),
+            &input_commitment_leaf_hashes,
+            &canonical_roster,
         );
         let gate = MpcLocalAuthorizationGate::open(config, &receipt_db, receipt_key)?;
         let mut nonce_store = NonceStore::open(&nonce_db, nonce_key)?;

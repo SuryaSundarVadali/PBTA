@@ -2,28 +2,26 @@
 # PBTA Encoding Specification
 
 **Protocol:** Policy-Bound Threshold Authorization (PBTA)  
-**Specification:** WorkflowEncodingV1  
-**Version:** 1.0  
+**Specification:** WorkflowEncodingV1 and PBTA-in-v1
+**Version:** 1.1
 **Status:** Draft — pending implementation review
 
 ---
 
 ## 1. Scope
 
-This document specifies the initial workflow commitment and membership-proof encoding used by the PBTA executor.
+This document specifies the workflow commitment and membership-proof encoding used by the PBTA executor, and the canonical `PBTA-in-v1` private-input commitment format.
 
 It defines:
 
-- Workflow-step leaf encoding.
-- Merkle internal-node encoding.
-- Deterministic padding.
-- Workflow-root construction.
-- Workflow-membership proof verification.
+- Workflow-step leaf encoding, Merkle nodes, padding, root construction, and membership-proof verification.
 - Initial sequential workflow-state semantics.
+- Root-independent authorization context for private-input commitments.
+- Private-input leaf encoding, party ordering, Merkle nodes, padding, and final root construction.
 
-All implementations must use identical byte-level encodings.
+All implementations must use identical byte-level encodings. The Rust and Python reference implementations and shared synthetic vector pass. The MASCOT PolicyV1 source now recomputes each private leaf from the same secret values consumed by the policy, but integrated pinned-runtime and signer-adversarial validation remain pending. Encoding conformance and enforcement validation are separate obligations.
 
-This document does not yet freeze group-key identifier derivation, policy identifier derivation, or private-input commitment construction. Those remain separate protocol dependencies.
+This document does not freeze group-key identifier derivation or policy identifier derivation. Those remain separate protocol dependencies.
 
 ## 2. Encoding Conventions
 
@@ -399,14 +397,121 @@ Rust and Solidity must produce identical values for every shared vector.
 
 Negative vectors must include modified step indices, action hashes, siblings, workflow-instance IDs, and proof ordering.
 
-## 13. Explicitly Open Encoding Decisions
+## 13. PBTA-in-v1 Private-Input Commitment
 
-The following remain outside the scope of this workflow milestone:
+This section defines the canonical commitment encoding for the private values consumed by PolicyV1. The implementation source now includes the signer-side manifest check and an in-MPC leaf-recomputation boundary; the integrated production-path tests are still required before claiming the opening relation has been validated.
+
+### 13.1 Party order and supported size
+
+Let `N` be the number of MPC participants, with `2 <= N <= 16`. Party index `i` is the zero-based position of the participant in the canonical, ascending sequence of participant identifiers from the active DKG group descriptor. It is not message-arrival order or a coordinator-selected permutation.
+
+The signer must verify that its configured MP-SPDZ player ID maps to its own FROST identifier at that exact roster position before it accepts an MPC result or releases a signing share. The active `group_key_id` is included in the context below and binds the group configuration under the existing group-key derivation assumptions. A group configuration without a verifiable canonical participant ordering cannot use `PBTA-in-v1`.
+
+### 13.2 Root-independent precommit context
+
+The context is constructed before `input_commitment_root` is inserted into the authorization:
+
+1. Copy the complete `AuthorizationV1`.
+2. Set `input_commitment_root` to 32 zero bytes.
+3. Encode all 13 fields using the canonical 416-byte ABI body from `spec/authorization.md`.
+4. Compute:
+
+```text
+precommit_context = keccak256(
+    ASCII("PBTA-in-context-v1")
+    || ABI_ENCODED_AUTHORIZATION_BODY_WITH_ZERO_INPUT_ROOT
+)
+```
+
+The precommit context therefore binds the protocol version, chain ID, executor, group key ID, epoch, workflow root and step, action hash, policy ID, session ID, expected state version, and expiry. It deliberately excludes the input root and does not use the complete authorization digest, avoiding a circular definition.
+
+### 13.3 Party leaf encoding
+
+Each participant independently chooses a fresh, uniformly random 32-byte salt and keeps it private. Its leaf is:
+
+```text
+leaf_i = SHA256(
+    ASCII("PBTA-in-v1/leaf")
+    || precommit_context[32]
+    || uint16_be(i)
+    || uint64_be(capacity_i)
+    || uint8(compliant_i)
+    || uint64_be(risk_i)
+    || salt_i[32]
+)
+```
+
+The byte sequence is concatenated exactly as shown; integer encodings are fixed-width unsigned big-endian, with no ABI word padding. `compliant_i` is encoded as a byte so that malformed byte values can still be committed and then rejected by the PolicyV1 Boolean range check. Capacity, compliance, and risk remain subject to the tighter PolicyV1 ranges. A value that cannot be represented in its specified leaf width cannot produce a valid PBTA-in-v1 opening.
+
+The leaf commits to the exact private values and salt used for that party's MPC input. A fresh salt is required for each commitment; salts must not be reused across sessions.
+
+### 13.4 Padding leaves
+
+Let `P` be the smallest power of two greater than or equal to `N`. For each padding index `i` where `N <= i < P`, compute:
+
+```text
+padding_leaf_i = SHA256(
+    ASCII("PBTA-in-v1/pad")
+    || precommit_context[32]
+    || uint16_be(i)
+)
+```
+
+Padding leaves are deterministic and are not participant inputs.
+
+### 13.5 Internal nodes and final root
+
+For each adjacent pair, preserve positional order and compute:
+
+```text
+parent = SHA256(
+    ASCII("PBTA-in-v1/node")
+    || left_child[32]
+    || right_child[32]
+)
+```
+
+Do not sort children. Continue until one `tree_root` remains. Then bind the exact participant count:
+
+```text
+input_commitment_root = SHA256(
+    ASCII("PBTA-in-v1/root")
+    || precommit_context[32]
+    || uint16_be(N)
+    || tree_root[32]
+)
+```
+
+The resulting 32-byte value is placed in `AuthorizationV1.input_commitment_root` before calculating the ordinary PBTA authorization digest and signing it.
+
+### 13.6 Public manifest and independent root validation
+
+The public commitment manifest contains the ordered `N` leaf hashes. Each signer independently reconstructs the padded tree and final root from this complete list and compares it with the root in the exact authorization. The manifest contains no salts or private input values.
+
+The complete ordered list is used rather than a coordinator-supplied inclusion path so that each signer can validate the same party-to-leaf mapping. The group descriptor's canonical participant ordering determines which participant owns each leaf index.
+
+### 13.7 Shared test vector
+
+`spec/vectors/PBTA-in-v1.json` contains a synthetic three-party known-answer vector with the precommit context, private test openings, leaf hashes, padding leaf, internal nodes, tree root, and final root. Its salts are public test material and must never be reused as operational salts.
+
+### 13.8 Required MPC enforcement boundary
+
+A host-side opening check is not sufficient. Before a gate can claim precommitted-input consistency:
+
+1. Every signer must validate the public ordered leaf manifest against the signed input root and its locally verified roster mapping.
+2. The MASCOT computation must recompute each leaf from the same secret arithmetic variables that PolicyV1 later uses for its capacity, compliance, and risk decision, plus that party's secret salt.
+3. Inside the MPC computation, each recomputed 256-bit digest must equal the corresponding public leaf hash. All party comparisons must succeed for the gate to accept.
+4. No private value, salt, or recomputed leaf digest is revealed. Only the final policy Boolean is revealed separately to each party.
+5. A substituted actual MPC input following a valid host-side opening must therefore fail inside MPC, before signer-local receipt acceptance or nonce reservation.
+
+The selected implementation path is MASCOT SHA-256 leaf recomputation and equality against the public leaf list. The pinned MP-SPDZ SHA-256 circuit and arithmetic-to-binary conversion passed the isolated synthetic feasibility probe at MP-SPDZ commit `113c4e47dd94bca9ecab029d2f0abe649bea5c52` and Bristol-circuit commit `1603ed6aa12348c2ef15ed8395b9b96e4c558b7f`, using `-P 170141183460469231731687303715884105727 -E mascot -Y`. The production PolicyV1 source, signer gate, roster-position mapping, and local seven-value input writer have since been wired to recompute the leaves from the exact secret values consumed by the policy. The public compile configuration is content-addressed by SHA-256 and checked by the MPC source; the source and circuit revisions are included in policy identity. This source integration is not yet a validated security property: the three-case integrated MASCOT test (valid, policy-denied, and post-manifest MPC-input substitution), compiled/reference comparisons, and signer/receipt adversarial tests must pass in the pinned runtime before claiming `PBTA-in-v1` opening consistency.
+
+## 14. Explicitly Open Encoding Decisions
+
+The following remain outside this document's scope:
 
 - `group_key_id` derivation.
 - `policy_id` derivation.
-- Private-input commitment leaf format.
-- Private-input Merkle tree structure.
 - DKG transcript identifier encoding.
 
-These formats must be specified before their respective integrations.
+MPC enforcement of the `PBTA-in-v1` opening relation remains an implementation and validation obligation, not an open byte-encoding decision.

@@ -120,7 +120,7 @@ This milestone's integration harness is local-only:
 - DKG participants are simulated inside one process. Its deterministic pairwise test-key derivation is not secure key agreement or authenticated multi-host DKG transport.
 - MASCOT parties run on `localhost` with transport encryption disabled. Real organizations require authenticated, integrity-protected channels and an explicit party-to-organization certificate mapping.
 - Demo keys and the funded local Besu development transaction key are not production secrets.
-- M6/M7 bind `input_commitment_root` to the authorization context and receipt, but do not prove that private input values open to the PBTA input commitment tree.
+- The current source adds PBTA-in-v1 manifest validation, exact DKG-roster position checks, and MASCOT-side SHA-256 leaf recomputation from the same secret values consumed by PolicyV1. The isolated SHA-256 probe passed, but integrated policy/substitution and signer-adversarial validation remain pending; do not yet claim the committed-input property as experimentally validated.
 - Encrypted SQLite durability does not prevent restoring an older database snapshot. Receipt/nonce databases and keys require rollback-resistant operational storage in production.
 - The local target is a test contract. Successful target execution does not prove application-specific business correctness.
 - No relayer, multi-host coordinator, key-management service, hardware-backed key custody, production TLS provisioning, or independent cryptographic audit is included.

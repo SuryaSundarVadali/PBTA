@@ -1651,6 +1651,7 @@ name = "pbta-types"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "sha2",
 ]
 
 [[package]]

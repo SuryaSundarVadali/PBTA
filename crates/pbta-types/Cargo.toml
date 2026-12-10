@@ -7,5 +7,6 @@ description = "Shared protocol types for Policy-Bound Threshold Authorization"
 
 [dependencies]
 alloy-primitives = "=1.7.3"
+sha2 = "=0.10.9"
 
 [dev-dependencies]

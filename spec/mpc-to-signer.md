@@ -73,13 +73,23 @@ receipt_context_id = keccak256(
     || uint16_be(party_id)
     || uint8(encrypted_transport)
     || serialized_frost_identifier
+    || keccak256(
+         ASCII("PBTA-MPC-DKG-ROSTER-v1")
+         || for each serialized roster identifier:
+              uint16_be(identifier_length) || identifier
+       )
     || int128_be(local_capacity)
     || int128_be(local_compliance_flag)
     || int128_be(local_risk)
+    || keccak256(local_salt[32])
+    || keccak256(
+         ASCII("PBTA-MPC-INPUT-MANIFEST-v1")
+         || leaf_0 || ... || leaf_(party_count-1)
+       )
 )
 ```
 
-The additional private-input bytes are included only in the local receipt context, not in the public M6 `context_id`. They prevent a signer from silently reusing an accepted receipt after its local configured inputs change for the same session. They are not a substitute for proving that the inputs open to `input_commitment_root`.
+The additional private-input bytes and their hashes are included only in the local receipt context, not in the public M6 `context_id`. The receipt prevents a signer from silently reusing an accepted receipt after its local input, salt, DKG roster, or public manifest changes for the same session. This receipt binding is defense in depth; it does not replace the MASCOT opening check, which must compare the digest recomputed from the actual MPC inputs with the public leaf.
 
 The M6 context ID is the value emitted by the MPC program. The receipt-context ID is local to the signer and is used only for receipt storage and associated-data authentication. It also binds the local `encrypted_transport` setting, preventing a cached receipt from being silently reused after changing the configured channel-security mode. The local policy configuration must be trusted: `requested_amount` must be independently extracted from and checked against the authorized action, and `max_total_risk` must come from the signer's locally approved policy configuration, not from an untrusted coordinator. The gate also checks the authorization's chain ID, executor address, action hash, group key ID, and epoch against explicit local expected values before it starts MASCOT. The application must populate these values from its validated request and active group configuration. In particular, it must compute the expected action hash from the actual target/value/calldata and derive `requested_amount` from that same action; setting both independently from coordinator input would defeat this check.
 
@@ -205,7 +215,7 @@ The example uses a synthetic AuthorizationV1 context fixture and dealer-generate
 
 ## 8. Security boundaries and exclusions
 
-1. **Input commitments:** M6 includes `input_commitment_root` in the context, and M7 binds it into each local receipt. Neither M6 nor M7 verifies that the private values open to the `PBTA-in-v1` commitment tree. Do not claim precommitted-input consistency until the canonical commitment encoding and an in-MPC opening check or separate sound proof are implemented.
+1. **Input commitments:** The current source validates the complete ordered leaf manifest and the local DKG-roster position before receipt reservation. The PolicyV1 MASCOT source recomputes every leaf from the same secret values consumed by the policy, including the local salt limbs, and compares it with the public manifest. A separate local host preflight is not treated as sufficient. The isolated pinned SHA-256 probe passed, but the integrated MASCOT acceptance/denial/substitution experiment and signer/receipt adversarial suite remain unrun; therefore precommitted-input consistency is not yet a validated property.
 2. **Authenticated MPC networking:** the local demo uses `localhost` with `encrypted_transport = false`. MP-SPDZ's dishonest-majority protocols default to unencrypted TCP transport; the MASCOT MAC checks protect the MPC computation but do not encrypt or authenticate the network channel. For a multi-host deployment, set `MpcGateConfig.encrypted_transport = true` to pass MP-SPDZ `-e`, and provision MP-SPDZ TLS certificates/private keys for the party identities on every host, or protect all party channels with an independently authenticated and integrity-protected network tunnel. Do not expose raw MP-SPDZ ports to an untrusted network. Certificate private keys must be generated and kept under each party's control; distribute only the required public certificates and configure the party identity/CA mapping correctly.
 3. **Local process trust:** the receipt attests that the trusted local signer process observed a successful local MASCOT process and matching local output. It is not a portable proof of execution for another machine, and it does not protect against compromise of the signer host or privileged local process.
 4. **Rollback:** encrypted receipts and SQLite durability do not prevent restoration of an old database snapshot. The M7 receipt DB and M4/M8 nonce DB must be protected from rollback together with the signer host's storage controls. A rollback-resistant monotonic store remains a deployment dependency.
@@ -214,4 +224,4 @@ The example uses a synthetic AuthorizationV1 context fixture and dealer-generate
 7. **Policy parameters:** each signer must derive `requested_amount` from the authorized action and load the risk cap from local approved policy configuration. The coordinator must not be able to choose either independently of the signed authorization and local policy.
 8. **Group configuration:** the MP-SPDZ party-to-FROST identifier mapping must match the active DKG roster and `group_key_id`; the demo's dealer-generated test mapping is illustrative only. Populate `expected_frost_identifier` from the exact local `KeyPackage::identifier()` and the other expected fields from trusted local group/deployment configuration.
 
-M7 completes the software path from a party-local MASCOT decision to the existing FROST authorization gate. It does not complete a production network deployment, commitment-opening verification, host rollback protection, or independent cryptographic audit.
+M7 connects a party-local MASCOT decision to the existing FROST authorization gate. The PBTA-in-v1 opening check is present in the current source, but remains unvalidated until the integrated pinned-MASCOT acceptance/denial/substitution experiment and signer/receipt adversarial tests pass. This does not establish a production network deployment, independent host trust domains, hardware-backed rollback protection, or an independent cryptographic audit.

@@ -2,3 +2,6 @@ repository=https://github.com/data61/MP-SPDZ
 tag=v0.4.4
 expected_short_commit=113c4e4
 protocol=MASCOT
+circuits_repository=https://github.com/mkskeller/bristol-fashion
+circuits_commit=1603ed6aa12348c2ef15ed8395b9b96e4c558b7f
+expected_full_commit=113c4e47dd94bca9ecab029d2f0abe649bea5c52

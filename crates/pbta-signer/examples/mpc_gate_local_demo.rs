@@ -18,7 +18,12 @@ use pbta_signer::{
     begin_persistent_authorized_signing, load_local_key_32, AuthorizationGateError, MpcGateConfig,
     MpcLocalAuthorizationGate, NonceStore, PrivatePolicyInput, SignerError,
 };
-use pbta_types::AuthorizationV1;
+use pbta_types::{
+    derive_input_precommit_context, input_commitment_leaf_hash,
+    input_commitment_root_from_leaf_hashes, AuthorizationV1,
+};
+use rand::RngCore;
+use zeroize::Zeroizing;
 
 fn derive_policy_id(repo_root: &Path, mp_spdz_home: &Path) -> Result<B256, Box<dyn Error>> {
     let output = Command::new("bash")
@@ -48,9 +53,9 @@ fn prepare_private_directory(path: &Path) -> Result<(), Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() != 8 {
+    if args.len() != 7 {
         eprintln!(
-            "Usage: mpc_gate_local_demo REQUESTED_AMOUNT MAX_TOTAL_RISK SESSION_ID INPUT_ROOT STATE_DIR KEY_DIR MP_SPDZ_HOME"
+            "Usage: mpc_gate_local_demo REQUESTED_AMOUNT MAX_TOTAL_RISK SESSION_ID STATE_DIR KEY_DIR MP_SPDZ_HOME"
         );
         std::process::exit(2);
     }
@@ -58,10 +63,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let requested_amount: u64 = args[1].parse()?;
     let max_total_risk: u64 = args[2].parse()?;
     let session_id = B256::from_str(&args[3])?;
-    let input_root = B256::from_str(&args[4])?;
-    let state_dir = PathBuf::from(&args[5]);
-    let key_dir = PathBuf::from(&args[6]);
-    let mp_spdz_home = PathBuf::from(&args[7]);
+    let state_dir = PathBuf::from(&args[4]);
+    let key_dir = PathBuf::from(&args[5]);
+    let mp_spdz_home = PathBuf::from(&args[6]);
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
 
     prepare_private_directory(&state_dir)?;
@@ -75,7 +79,33 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // This AuthorizationV1 is a local integration fixture only. It is not a
     // valid request for a deployed executor and must never be signed/submitted.
-    let authorization = AuthorizationV1 {
+    // Synthetic inputs and salts are generated afresh for each demo run.
+    let mut salts = [[0u8; 32]; 3];
+    for salt in &mut salts {
+        rand::rngs::OsRng.fill_bytes(salt);
+    }
+    let private_inputs = [
+        PrivatePolicyInput {
+            capacity: 500_000_000,
+            compliant: 1,
+            risk: 40,
+            salt: Zeroizing::new(salts[0]),
+        },
+        PrivatePolicyInput {
+            capacity: 400_000_000,
+            compliant: 1,
+            risk: 30,
+            salt: Zeroizing::new(salts[1]),
+        },
+        PrivatePolicyInput {
+            capacity: 300_000_000,
+            compliant: 1,
+            risk: 20,
+            salt: Zeroizing::new(salts[2]),
+        },
+    ];
+
+    let mut authorization = AuthorizationV1 {
         protocol_version: 1,
         chain_id: U256::from(20261205_u64),
         executor_contract: Address::ZERO,
@@ -85,11 +115,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         step_index: 0,
         action_hash: B256::from([0x22; 32]),
         policy_id,
-        input_commitment_root: input_root,
+        input_commitment_root: B256::ZERO,
         session_id,
         expected_state_version: 0,
         expiry: 4_000_000_000,
     };
+
+    let precommit_context = derive_input_precommit_context(&authorization);
+    let input_commitment_leaf_hashes = private_inputs
+        .iter()
+        .enumerate()
+        .map(|(party_index, input)| {
+            input_commitment_leaf_hash(
+                precommit_context,
+                party_index as u16,
+                input.capacity as u64,
+                input.compliant as u8,
+                input.risk as u64,
+                &*input.salt,
+            )
+        })
+        .collect::<Vec<_>>();
+    authorization.input_commitment_root =
+        input_commitment_root_from_leaf_hashes(precommit_context, &input_commitment_leaf_hashes)?;
 
     // Demo-only dealer key generation gives this test harness three FROST
     // KeyPackages. Production signers load their participant-local DKG output.
@@ -107,25 +155,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
         .collect::<Result<Vec<_>, frost::Error>>()?;
     key_packages.sort_by_key(|(identifier, _)| identifier.serialize());
-
-    // Synthetic inputs match the committed M6 example values.
-    let private_inputs = [
-        PrivatePolicyInput {
-            capacity: 500_000_000,
-            compliant: 1,
-            risk: 40,
-        },
-        PrivatePolicyInput {
-            capacity: 400_000_000,
-            compliant: 1,
-            risk: 30,
-        },
-        PrivatePolicyInput {
-            capacity: 300_000_000,
-            compliant: 1,
-            risk: 20,
-        },
-    ];
+    let canonical_roster = key_packages
+        .iter()
+        .map(|(identifier, _)| identifier.serialize())
+        .collect::<Vec<_>>();
 
     let mut handles = Vec::new();
     for (party_index, (identifier, key_package)) in key_packages.into_iter().enumerate() {
@@ -165,7 +198,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             expected_group_key_id: authorization.group_key_id,
             expected_epoch: authorization.epoch,
             expected_frost_identifier: identifier.serialize(),
-            private_input: private_inputs[party_index],
+            canonical_roster: canonical_roster.clone(),
+            private_input: private_inputs[party_index].clone(),
+            input_commitment_leaf_hashes: input_commitment_leaf_hashes.clone(),
         };
 
         handles.push(thread::spawn(

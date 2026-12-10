@@ -1,0 +1,51 @@
+# Isolated PBTA-in-v1 SHA-256 leaf-hashing feasibility probe.
+# The only inputs are synthetic, published test-vector values. This program
+# is not used by PolicyV1 and must not be used to authorize a request.
+
+from Compiler.types import sint
+from Compiler.GC.types import sbitvec
+from Compiler.circuit import sha256
+from Compiler.library import print_ln
+
+program.set_bit_length(64)
+
+PARTY_COUNT = 3
+PRECOMMIT_CONTEXT_HEX = "67d0c43e795a171a380e524456f2b62bb57e11cf556f33af6af0c75ef2c1d719"
+LEAF_TAG_HEX = "504254412d696e2d76312f6c656166"  # ASCII("PBTA-in-v1/leaf")
+
+
+def unsigned_integer_bits(value, width):
+    # MP-SPDZ's sint-to-sbitvec conversion exposes the least-significant bit
+    # first. Reverse it to obtain the specified big-endian byte encoding.
+    return list(reversed(sbitvec(value, width, 64).v))
+
+
+context_bits = sbitvec.from_hex(PRECOMMIT_CONTEXT_HEX, reverse=False).v
+tag_bits = sbitvec.from_hex(LEAF_TAG_HEX, reverse=False).v
+
+for party in range(PARTY_COUNT):
+    # These are the same secret arithmetic inputs that PolicyV1 consumes,
+    # followed by the four big-endian uint64 limbs of the 32-byte salt.
+    capacity = sint.get_input_from(party)
+    compliant = sint.get_input_from(party)
+    risk = sint.get_input_from(party)
+    salt_limbs = [sint.get_input_from(party) for _ in range(4)]
+
+    public_leaf_prefix = (
+        tag_bits
+        + context_bits
+        + sbitvec.from_hex("%04x" % party, reverse=False).v
+    )
+    private_fields = (
+        unsigned_integer_bits(capacity, 64)
+        + unsigned_integer_bits(compliant, 8)
+        + unsigned_integer_bits(risk, 64)
+        + sum((unsigned_integer_bits(limb, 64) for limb in salt_limbs), [])
+    )
+    leaf_digest = sha256(sbitvec.from_vec(public_leaf_prefix + private_fields))
+
+    print_ln("PBTA_INPUT_COMMITMENT_PROBE_V1 party=%s", party)
+    # This probe intentionally reveals only the synthetic test leaf digest.
+    leaf_digest.reveal().print_reg()
+
+print_ln("PBTA_INPUT_COMMITMENT_PROBE_COMPLETE")

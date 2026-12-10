@@ -1,0 +1,77 @@
+{
+  "format": "PBTA-in-v1",
+  "hash": "SHA-256",
+  "context_hash": "Ethereum Keccak-256",
+  "authorization": {
+    "protocol_version": 1,
+    "chain_id": "31337",
+    "executor_contract": "0x0000000000000000000000000000000000001234",
+    "group_key_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "epoch": 7,
+    "workflow_root": "0x2222222222222222222222222222222222222222222222222222222222222222",
+    "step_index": 3,
+    "action_hash": "0x3333333333333333333333333333333333333333333333333333333333333333",
+    "policy_id": "0x4444444444444444444444444444444444444444444444444444444444444444",
+    "input_commitment_root_before_construction": "0x0000000000000000000000000000000000000000000000000000000000000000",
+    "session_id": "0x5555555555555555555555555555555555555555555555555555555555555555",
+    "expected_state_version": 9,
+    "expiry": 1893456000
+  },
+  "precommit_context": "0x67d0c43e795a171a380e524456f2b62bb57e11cf556f33af6af0c75ef2c1d719",
+  "parties": [
+    {
+      "party_index": 0,
+      "capacity": 500000000,
+      "compliant": 1,
+      "risk": 40,
+      "salt": "0x0000000000000000000000000000000000000000000000000000000000000001",
+      "leaf_hash": "0x048b91c751b4756bce8079fdf5b081a21a5945594ece13e81f88385680b31d9e"
+    },
+    {
+      "party_index": 1,
+      "capacity": 400000000,
+      "compliant": 1,
+      "risk": 30,
+      "salt": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "leaf_hash": "0x8ebae6f7318417cb15f9fe5f821e6ffaacb1db2a3c3051ee919822fa36d87239"
+    },
+    {
+      "party_index": 2,
+      "capacity": 300000000,
+      "compliant": 1,
+      "risk": 20,
+      "salt": "0x2222222222222222222222222222222222222222222222222222222222222222",
+      "leaf_hash": "0xe8e04ac924b127dd136b45a47cb74e41327188c8e5928212ca4030a36ec734ba"
+    }
+  ],
+  "padding_leaves": [
+    {
+      "party_index": 3,
+      "leaf_hash": "0x25e6fb21b954ca6b6d1c9626c05b21d3bdfcb9f8bd002e1228204aa6fc824725"
+    }
+  ],
+  "internal_nodes": [
+    {
+      "level": 1,
+      "position": 0,
+      "left": "0x048b91c751b4756bce8079fdf5b081a21a5945594ece13e81f88385680b31d9e",
+      "right": "0x8ebae6f7318417cb15f9fe5f821e6ffaacb1db2a3c3051ee919822fa36d87239",
+      "hash": "0xf4b97b4a4b041d38b92a8424277305e4bf9d309fba2dd055f588e0448c6441c9"
+    },
+    {
+      "level": 1,
+      "position": 1,
+      "left": "0xe8e04ac924b127dd136b45a47cb74e41327188c8e5928212ca4030a36ec734ba",
+      "right": "0x25e6fb21b954ca6b6d1c9626c05b21d3bdfcb9f8bd002e1228204aa6fc824725",
+      "hash": "0x1d6f64b0af742ccfb09c26fa903951293ce3a6146265b52e0d63964c5d178988"
+    }
+  ],
+  "tree_root": "0xb4991bbafc877d441b42f655de107bc680f220a1bff4c4df3138f81c5c001d52",
+  "input_commitment_root": "0x3e56b08c6490375b6c45c3fbccfbdcc5822f936505abc80e04735b944f18d757",
+  "notes": [
+    "This vector is synthetic and its salts are public test data.",
+    "The input_commitment_root field is excluded from precommit_context by setting it to zero before hashing.",
+    "Party order is canonical DKG roster order, not arrival order.",
+    "The MPC must recompute each leaf from the secret values and compare with the corresponding public leaf hash."
+  ]
+}

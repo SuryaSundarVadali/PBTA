@@ -300,12 +300,10 @@ fn build_authorization(
     let policy_id = derive_policy_id(repo_root, mp_spdz_home)?;
     let action_hash = make_action_hash(target, requested_amount);
     let workflow_root = make_workflow_root(session_id, action_hash);
-    // Development fixture placeholder, matching the limitation documented in M8:
-    // private policy values are not yet accompanied by commitment-opening proofs.
-    let input_root = match env::var("PBTA_INPUT_COMMITMENT_ROOT") {
-        Ok(value) => B256::from_str(&value)?,
-        Err(_) => keccak256(b"PBTA-M9-LOCAL-DIST-INPUT-ROOT-PLACEHOLDER"),
-    };
+    // PBTA-in-v1 requires an externally constructed root whose ordered leaf
+    // manifest is independently checked by every signer. No placeholder is
+    // accepted on the distributed signing path.
+    let input_root = parse_b256("PBTA_INPUT_COMMITMENT_ROOT")?;
 
     let authorization = AuthorizationV1 {
         protocol_version: 1,
@@ -458,15 +456,97 @@ fn write_besu_signature_fixture(
     Ok(())
 }
 
+fn next_private_input_field<'a>(
+    fields: &mut std::str::SplitWhitespace<'a>,
+    label: &str,
+    party_id: u16,
+) -> Result<&'a str, io::Error> {
+    fields
+        .next()
+        .ok_or_else(|| invalid_input(format!("P{party_id} private input is missing {label}")))
+}
+
 fn private_input(party_id: u16) -> Result<PrivatePolicyInput, Box<dyn Error>> {
-    let capacity_name = format!("PBTA_PRIVATE_CAPACITY_{party_id}");
-    let compliant_name = format!("PBTA_PRIVATE_COMPLIANT_{party_id}");
-    let risk_name = format!("PBTA_PRIVATE_RISK_{party_id}");
+    // The environment contains only a path, never private values or salts.
+    // The file must be the signer-owned seven-integer staging file produced by
+    // mpc/scripts/stage-inputs.py, protected by a 0700 parent and mode 0600.
+    let path = PathBuf::from(env::var("PBTA_PRIVATE_INPUT_FILE")?);
+    let metadata = fs::symlink_metadata(&path)?;
+    if !metadata.file_type().is_file() || metadata.len() > 512 {
+        return Err(invalid_input(format!(
+            "P{party_id} private input must be a regular non-symlink file of at most 512 bytes"
+        ))
+        .into());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid_input("private input path has no parent"))?;
+    let parent_metadata = fs::symlink_metadata(parent)?;
+    if !parent_metadata.is_dir() {
+        return Err(invalid_input("private input parent must be a directory").into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if parent_metadata.permissions().mode() & 0o077 != 0 {
+            return Err(invalid_input(format!(
+                "P{party_id} private input parent directory must be mode 0700 or stricter"
+            ))
+            .into());
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(invalid_input(format!(
+                "P{party_id} private input must not be accessible by group or others"
+            ))
+            .into());
+        }
+    }
+
+    let contents = Zeroizing::new(fs::read(&path)?);
+    let text = std::str::from_utf8(&contents)?;
+    let mut fields = text.split_whitespace();
+    let capacity = next_private_input_field(&mut fields, "capacity", party_id)?.parse::<i128>()?;
+    let compliant =
+        next_private_input_field(&mut fields, "compliance", party_id)?.parse::<i128>()?;
+    let risk = next_private_input_field(&mut fields, "risk", party_id)?.parse::<i128>()?;
+    let mut salt = Zeroizing::new([0u8; 32]);
+    for limb_index in 0..4 {
+        let limb = next_private_input_field(&mut fields, "salt limb", party_id)?.parse::<u64>()?;
+        let offset = limb_index * 8;
+        salt[offset..offset + 8].copy_from_slice(&limb.to_be_bytes());
+    }
+    if fields.next().is_some() {
+        return Err(invalid_input(format!(
+            "P{party_id} private input must contain exactly seven integers"
+        ))
+        .into());
+    }
+
     Ok(PrivatePolicyInput {
-        capacity: env::var(capacity_name)?.parse()?,
-        compliant: env::var(compliant_name)?.parse()?,
-        risk: env::var(risk_name)?.parse()?,
+        capacity,
+        compliant,
+        risk,
+        salt,
     })
+}
+
+fn input_commitment_leaf_hashes() -> Result<Vec<B256>, Box<dyn Error>> {
+    let value = env::var("PBTA_INPUT_COMMITMENT_LEAF_HASHES")?;
+    let leaves = value
+        .split(',')
+        .map(|item| B256::from_str(item.trim()).map_err(Into::into))
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    if leaves.len() != usize::from(PARTY_COUNT) {
+        return Err(invalid_input(
+            "PBTA_INPUT_COMMITMENT_LEAF_HASHES must contain exactly three roster-ordered hashes",
+        )
+        .into());
+    }
+    Ok(leaves)
 }
 
 fn open_gate(
@@ -515,6 +595,7 @@ fn open_nonce_store(
 
 struct GateConfigParams<'a> {
     repo_root: &'a Path,
+    canonical_roster: &'a [B256],
     mp_spdz_home: &'a Path,
     state_root: &'a Path,
     party_id: u16,
@@ -527,6 +608,7 @@ struct GateConfigParams<'a> {
 fn make_gate_config(params: GateConfigParams<'_>) -> Result<MpcGateConfig, Box<dyn Error>> {
     let GateConfigParams {
         repo_root,
+        canonical_roster,
         mp_spdz_home,
         state_root,
         party_id,
@@ -560,7 +642,12 @@ fn make_gate_config(params: GateConfigParams<'_>) -> Result<MpcGateConfig, Box<d
         expected_group_key_id: authorization.group_key_id,
         expected_epoch: authorization.epoch,
         expected_frost_identifier: identifier.serialize(),
+        canonical_roster: canonical_roster
+            .iter()
+            .map(|identifier| identifier.as_slice().to_vec())
+            .collect(),
         private_input: private_input(party_id)?,
+        input_commitment_leaf_hashes: input_commitment_leaf_hashes()?,
     })
 }
 
@@ -727,6 +814,7 @@ fn run_party(params: PartyRunParams<'_>) -> Result<(), Box<dyn Error>> {
     let identifier = frost::Identifier::try_from(party_id + 1)?;
     let config = make_gate_config(GateConfigParams {
         repo_root: &repo_root,
+        canonical_roster: &descriptor.participant_ids,
         mp_spdz_home,
         state_root,
         party_id,

@@ -275,3 +275,50 @@ git -C mpc/vendor/MP-SPDZ submodule update --init Programs/Circuits
 ```
 
 Do not run the main PolicyV1 gate with precommitted-input claims yet. If the probe passes, the next work package is to add a public leaf-manifest input and secret-salt limbs to `pbta_policy.mpc`, recompute/equality-check each leaf inside MASCOT, extend signer-local manifest validation and private input staging, add substitution/adversarial tests, update `derive-policy-id.sh` with the final `-Y`/hybrid build configuration, and rerun the exact regression suite. If the probe fails, retain the failure evidence and evaluate a sound alternative without weakening the claim silently.
+
+<!-- PBTA-M15-M18-RECONCILIATION -->
+
+## M15–M18 evidence checkpoint
+
+Detailed, sanitized run-level results and limitations are retained in the M15–M18 public evidence archive.
+
+```text
+check	status	detail
+m15-benchmark-definitions	PASS	identical file already present: /home/surya/Code/pbta/research/benchmarks/B0-B3-BENCHMARK-DEFINITIONS.md
+m15-benchmark-harness	PASS	identical file already present: /home/surya/Code/pbta/research/benchmarks/run-b0-b3-controlled.py
+m15-benchmark-analysis	PASS	identical file already present: /home/surya/Code/pbta/research/benchmarks/analyze-b0-b3.py
+package-static-validation	PASS	all bundled shell and Python files passed syntax/compile checks
+m15-b0-b3	BLOCKED	definitions and harness installed; actual measurement disabled; set PBTA_M15_RUN_BENCHMARKS=YES after reviewing and implementing the variant adapter
+m16-remote-repeats	INCOMPLETE	0/2 passed; exit=1; preserve all launched session state; do not retry failed sessions
+m17-local-dkg-fault	FAIL	isolated DKG fault tests incomplete; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-local-dkg-fault.log; preserve private lab state
+m17-rust-peer_transport	PASS	5 matching tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-cargo-peer_transport.log
+m17-rust-nonce	PASS	15 matching tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-cargo-nonce.log
+m17-rust-receipt	PASS	7 matching tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-cargo-receipt.log
+m17-rust-authorization_gate	SKIP	no matching tests found; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-cargo-authorization_gate.log
+m17-rust-dkg	PASS	12 matching tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-cargo-dkg.log
+m17-rust-anchor	PASS	7 matching tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-cargo-anchor.log
+m17-rust-frost	PASS	2 matching tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-cargo-frost.log
+m17-forge-FROSTVerifier	PASS	16 tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-forge-FROSTVerifier.log
+m17-forge-PBTAExecutor	PASS	54 tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-forge-PBTAExecutor.log
+m17-forge-PBTAWorkflow	PASS	14 tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-forge-PBTAWorkflow.log
+m17-live-tls-identity	NOT_RUN	no disposable remote TLS identity-fault fixture provided; existing VM identity files were not modified
+m17-remote-interruption	NOT_RUN	no controlled mid-protocol remote interruption fixture; signers were not stopped or restarted
+m17-concurrent-nonce-consumption	NOT_RUN	requires a dedicated isolated signer/nonce database concurrency harness; operational nonce databases were not opened
+m17-nonce-share-crash-boundaries	NOT_RUN	requires instrumented disposable signer storage; live receipt/nonce state was not modified
+m17-anchor-db-crash-boundary	NOT_RUN	requires a disposable TPM/anchor plus DB crash-injection fixture; live VM TPM indexes/databases were not touched
+```
+
+Research claim boundaries: B0 is an overhead reference, not security-equivalent; B1 discloses participant policy values to a designated evaluator; B2 runs three-party MASCOT without the in-circuit opening relation; B3 adds PBTA-in-v1 in-MPC opening verification. M16 read-only executor calls do not prove durable Besu state advancement. The system still requires all three MPC parties, uses 2-of-3 only for FROST, and the three current VMs share one physical host with software TPMs. DKG unanimity is not formal Byzantine reliable broadcast. Do not claim physical-host independence, hardware-backed rollback protection, or end-to-end 2-of-3 availability.
+
+<!-- PBTA-M18-FINAL-RECONCILIATION-20261212 -->
+
+## M18 final implementation/evidence status — 2026-12-12
+
+- M13 PBTA-in-v1 synthetic local MASCOT valid/denied/substituted cases: PASS, tied to the December 11 pinned source/runtime run.
+- M15 B0–B3 comparative benchmark: BLOCKED; no reviewed executable adapter and no comparable measurements.
+- M16 repeated remote MASCOT/FROST execution: INCOMPLETE, 0/2 passes; a fresh session was created before launcher failure and its state was preserved.
+- M17 regression closure: PASS at commit `1026d639c5c5660f69ee242afdd167393995f530`; all seven checks in the December 12 runner passed, including both new Rust FROST tests, the stale-workflow Foundry regression, and full Rust/Foundry suites.
+- Deployment scope: three guests on one physical workstation with software TPM emulators. Three MASCOT participants are required even though FROST signing is 2-of-3. DKG agreement is synchronous unanimous fail-closed acceptance.
+- Not established: B0–B3 performance claims; M16 repeatability; independent-host or hardware-TPM trust; live TLS/remote interruption/crash-boundary faults; and a single PBTA-in-v1 remote authorization-to-durable-Besu transaction trace.
+
+M18 is a documentation and evidence reconciliation closeout. It records blockers rather than converting them into completed experiments. See `research/M18-RESEARCH-CLOSEOUT.md` and `research/M18-EVIDENCE-LEDGER.tsv`.

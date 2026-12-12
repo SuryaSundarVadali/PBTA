@@ -109,3 +109,52 @@ are a single observed run and must not be presented as comparative results.
 A SHA-256 bit-order correction has been prepared but not yet validated by a
 fresh integrated MASCOT execution. Consequently, the central
 precommitted-input consistency claim remains **not established**.
+
+<!-- PBTA-M15-M18-RECONCILIATION -->
+
+## M15–M18 evidence checkpoint
+
+Detailed, sanitized run-level results and limitations are retained in the M15–M18 public evidence archive.
+
+```text
+check	status	detail
+m15-benchmark-definitions	PASS	identical file already present: /home/surya/Code/pbta/research/benchmarks/B0-B3-BENCHMARK-DEFINITIONS.md
+m15-benchmark-harness	PASS	identical file already present: /home/surya/Code/pbta/research/benchmarks/run-b0-b3-controlled.py
+m15-benchmark-analysis	PASS	identical file already present: /home/surya/Code/pbta/research/benchmarks/analyze-b0-b3.py
+package-static-validation	PASS	all bundled shell and Python files passed syntax/compile checks
+m15-b0-b3	BLOCKED	definitions and harness installed; actual measurement disabled; set PBTA_M15_RUN_BENCHMARKS=YES after reviewing and implementing the variant adapter
+m16-remote-repeats	INCOMPLETE	0/2 passed; exit=1; preserve all launched session state; do not retry failed sessions
+m17-local-dkg-fault	FAIL	isolated DKG fault tests incomplete; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-local-dkg-fault.log; preserve private lab state
+m17-rust-peer_transport	PASS	5 matching tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-cargo-peer_transport.log
+m17-rust-nonce	PASS	15 matching tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-cargo-nonce.log
+m17-rust-receipt	PASS	7 matching tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-cargo-receipt.log
+m17-rust-authorization_gate	SKIP	no matching tests found; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-cargo-authorization_gate.log
+m17-rust-dkg	PASS	12 matching tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-cargo-dkg.log
+m17-rust-anchor	PASS	7 matching tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-cargo-anchor.log
+m17-rust-frost	PASS	2 matching tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-cargo-frost.log
+m17-forge-FROSTVerifier	PASS	16 tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-forge-FROSTVerifier.log
+m17-forge-PBTAExecutor	PASS	54 tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-forge-PBTAExecutor.log
+m17-forge-PBTAWorkflow	PASS	14 tests; log=/home/surya/.local/state/pbta/m15-m18/20261211T211417Z/public/logs/m17-forge-PBTAWorkflow.log
+m17-live-tls-identity	NOT_RUN	no disposable remote TLS identity-fault fixture provided; existing VM identity files were not modified
+m17-remote-interruption	NOT_RUN	no controlled mid-protocol remote interruption fixture; signers were not stopped or restarted
+m17-concurrent-nonce-consumption	NOT_RUN	requires a dedicated isolated signer/nonce database concurrency harness; operational nonce databases were not opened
+m17-nonce-share-crash-boundaries	NOT_RUN	requires instrumented disposable signer storage; live receipt/nonce state was not modified
+m17-anchor-db-crash-boundary	NOT_RUN	requires a disposable TPM/anchor plus DB crash-injection fixture; live VM TPM indexes/databases were not touched
+```
+
+Research claim boundaries: B0 is an overhead reference, not security-equivalent; B1 discloses participant policy values to a designated evaluator; B2 runs three-party MASCOT without the in-circuit opening relation; B3 adds PBTA-in-v1 in-MPC opening verification. M16 read-only executor calls do not prove durable Besu state advancement. The system still requires all three MPC parties, uses 2-of-3 only for FROST, and the three current VMs share one physical host with software TPMs. DKG unanimity is not formal Byzantine reliable broadcast. Do not claim physical-host independence, hardware-backed rollback protection, or end-to-end 2-of-3 availability.
+
+<!-- PBTA-M18-FINAL-RECONCILIATION-20261212 -->
+
+## M18 final reconciliation — 2026-12-12
+
+This section is the latest claim/evidence checkpoint and supersedes earlier pending statements where later dated evidence is recorded. Historical entries remain in place to preserve their original audit history.
+
+- **PBTA-in-v1 / MASCOT:** the December 11 local synthetic three-party run passed all three cases: valid committed opening `accepted=1`, denied policy `accepted=0`, and post-manifest substituted input `accepted=0`. This binds the tested synthetic inputs to the commitment construction; it does not prove external input truth or a remote Besu execution.
+- **M15:** B0–B3 comparative measurements remain BLOCKED because no reviewed executable variant adapter was available. The five-run M12 local simulated pipeline is descriptive only and is not a B0–B3 comparison.
+- **M16:** fresh remote repeats remain INCOMPLETE (0/2 passed); the December 11 launcher failed after creating a fresh session and preserved state. No session reuse or reset is authorized by this evidence record.
+- **M17:** commit `1026d639c5c5660f69ee242afdd167393995f530` passed all seven recorded validation checks on December 12, including stale workflow-state, invalid individual FROST share, and one-signer-only rejection tests, the full Rust workspace, and full Foundry suite.
+- **Availability and trust:** the configured MASCOT gate requires all three parties; the 2-of-3 threshold applies only to FROST. The three VMs share one physical workstation and use software TPMs. DKG agreement is synchronous all-roster fail-closed unanimity, not formally proven Byzantine reliable broadcast.
+- **Remaining operational gaps:** live TLS identity faults, remote mid-protocol interruption, deployed multi-VM signer concurrency, nonce/share crash boundaries, anchor/database crash divergence, independent physical hosts, and hardware TPM evaluation remain unperformed or not established. One isolated DKG fault-lab run passed and a later attempt failed; treat repeatability as unresolved.
+
+See `research/M18-RESEARCH-CLOSEOUT.md` and `research/M18-EVIDENCE-LEDGER.tsv` for the complete claim matrix, threat model, artifact hashes, and publication-safe wording.

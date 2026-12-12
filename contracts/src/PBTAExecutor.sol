@@ -624,7 +624,7 @@ contract PBTAExecutor {
     /// @dev Irreversibly marks this authorization and workflow step as consumed
     ///      in the current transaction and advances the expected state version.
     function _consumeAuthorization(AuthorizationV1 calldata auth, uint32 stepCount, bytes32 authorizationDigest)
-        private
+        internal
     {
         WorkflowState storage state = workflowStates[auth.workflowRoot];
 

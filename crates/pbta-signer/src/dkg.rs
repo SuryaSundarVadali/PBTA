@@ -1210,6 +1210,156 @@ mod tests {
     }
 
     #[test]
+    fn invalid_signature_share_rejection() {
+        let outputs = run_three_party_dkg();
+        let selected = [0usize, 2usize];
+        let mut rng = OsRng;
+        let mut nonces = BTreeMap::new();
+        let mut commitments = BTreeMap::new();
+
+        for index in selected {
+            let key_package = &outputs[index].key_package;
+            let (signing_nonces, signing_commitments) =
+                frost::round1::commit(key_package.signing_share(), &mut rng);
+            nonces.insert(*key_package.identifier(), signing_nonces);
+            commitments.insert(*key_package.identifier(), signing_commitments);
+        }
+
+        let message = b"PBTA invalid signature-share rejection";
+        let signing_package = frost::SigningPackage::new(commitments, message);
+        let mut signature_shares = BTreeMap::new();
+
+        for index in selected {
+            let key_package = &outputs[index].key_package;
+            let share = frost::round2::sign(
+                &signing_package,
+                nonces.get(key_package.identifier()).expect("nonce missing"),
+                key_package,
+            )
+            .expect("valid FROST share generation failed");
+            signature_shares.insert(*key_package.identifier(), share);
+        }
+
+        assert!(
+            frost::aggregate(
+                &signing_package,
+                &signature_shares,
+                &outputs[0].public_key_package
+            )
+            .is_ok(),
+            "the unmodified two-share fixture must aggregate successfully"
+        );
+
+        let culprit = *signature_shares
+            .keys()
+            .next()
+            .expect("signer share missing");
+        let mut corrupted_bytes = signature_shares
+            .get(&culprit)
+            .expect("signature share missing")
+            .serialize();
+        assert_eq!(
+            corrupted_bytes.len(),
+            32,
+            "FROST scalar share encoding must be 32 bytes"
+        );
+        // Zero is a canonical scalar encoding but is not the valid share
+        // generated above, so deserialization succeeds and share verification
+        // must identify the signer during aggregation.
+        corrupted_bytes.fill(0);
+        let corrupted_share = frost::round2::SignatureShare::deserialize(&corrupted_bytes)
+            .expect("zero scalar must be a canonical signature-share encoding");
+        signature_shares.insert(culprit, corrupted_share);
+
+        match frost::aggregate(
+            &signing_package,
+            &signature_shares,
+            &outputs[0].public_key_package,
+        ) {
+            Err(frost::Error::InvalidSignatureShare { culprits }) => {
+                assert!(
+                    culprits.contains(&culprit),
+                    "aggregator must identify the participant with the corrupted share"
+                );
+            }
+            Err(other) => panic!("expected InvalidSignatureShare, received {other:?}"),
+            Ok(_) => panic!("aggregation accepted a corrupted FROST signature share"),
+        }
+    }
+
+    #[test]
+    fn single_signer_only_rejection() {
+        let outputs = run_three_party_dkg();
+        let selected = [0usize, 2usize];
+        let mut rng = OsRng;
+        let mut nonces = BTreeMap::new();
+        let mut commitments = BTreeMap::new();
+
+        for index in selected {
+            let key_package = &outputs[index].key_package;
+            let (signing_nonces, signing_commitments) =
+                frost::round1::commit(key_package.signing_share(), &mut rng);
+            nonces.insert(*key_package.identifier(), signing_nonces);
+            commitments.insert(*key_package.identifier(), signing_commitments);
+        }
+
+        let message = b"PBTA single signer threshold rejection";
+        let signing_package = frost::SigningPackage::new(commitments, message);
+        let mut signature_shares = BTreeMap::new();
+
+        for index in selected {
+            let key_package = &outputs[index].key_package;
+            let share = frost::round2::sign(
+                &signing_package,
+                nonces.get(key_package.identifier()).expect("nonce missing"),
+                key_package,
+            )
+            .expect("valid two-of-three share generation failed");
+            signature_shares.insert(*key_package.identifier(), share);
+        }
+
+        let signer_index = selected[0];
+        let key_package = &outputs[signer_index].key_package;
+        let signer_id = *key_package.identifier();
+        let one_commitment = signing_package
+            .signing_commitments()
+            .get(&signer_id)
+            .expect("selected signer commitment missing")
+            .clone();
+        let one_signer_package =
+            frost::SigningPackage::new(BTreeMap::from([(signer_id, one_commitment)]), message);
+
+        assert!(matches!(
+            frost::round2::sign(
+                &one_signer_package,
+                nonces
+                    .get(&signer_id)
+                    .expect("selected signer nonce missing"),
+                key_package
+            ),
+            Err(frost::Error::IncorrectNumberOfCommitments)
+        ));
+
+        // Exercise the aggregator's independent count check. FROST round two
+        // has already rejected the one-commitment package above; this one-share
+        // map is paired with that package so the aggregator must reject it
+        // before it reaches individual share verification.
+        let one_share = signature_shares
+            .get(&signer_id)
+            .expect("selected signer share missing")
+            .clone();
+        let one_signature_share = BTreeMap::from([(signer_id, one_share)]);
+        assert!(matches!(
+            frost::aggregate(
+                &one_signer_package,
+                &one_signature_share,
+                &outputs[0].public_key_package
+            ),
+            Err(frost::Error::IncorrectNumberOfShares)
+        ));
+    }
+
+    #[test]
     fn round_two_envelope_detects_tampering_and_wrong_pairwise_key() {
         // Build one direct AEAD envelope to exercise authenticated metadata.
         let sender = identifier(1);

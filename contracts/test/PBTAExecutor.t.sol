@@ -70,6 +70,14 @@ contract PBTAExecutorFrostHarness is PBTAExecutor {
     function verifySignatureForTest(bytes32 digest, bytes calldata signature) external view returns (bool) {
         return _verifyFrostSignature(digest, signature);
     }
+
+    /// @dev Test-only entry point for exercising the production workflow-state
+    ///      consumption routine without requiring a second static FROST fixture.
+    function consumeAuthorizationForTest(PBTAExecutor.AuthorizationV1 calldata auth, uint32 stepCount, bytes32 digest)
+        external
+    {
+        _consumeAuthorization(auth, stepCount, digest);
+    }
 }
 
 contract PBTAExecutorTest is Test {
@@ -980,6 +988,71 @@ contract PBTAExecutorTest is Test {
         vm.expectRevert(PBTAExecutor.InvalidInitialWorkflowState.selector);
 
         executor.validateAuthorization(auth, action, workflowInstanceId, stepCount, proof);
+    }
+
+    function testRejectsStaleWorkflowState() public {
+        address[] memory targets = new address[](1);
+        bytes4[] memory selectors = new bytes4[](1);
+        targets[0] = TARGET;
+        selectors[0] = SELECTOR;
+
+        PBTAExecutorFrostHarness executor =
+            new PBTAExecutorFrostHarness(GROUP_KEY_ID, EPOCH, GENERATOR_X, GENERATOR_Y, targets, selectors);
+
+        bytes32 workflowInstanceId = keccak256("PBTA stale workflow state test");
+        uint32 stepCount = 2;
+
+        PBTAExecutor.Action memory action;
+        action.target = TARGET;
+        action.value = 0;
+        action.data = abi.encodeWithSelector(SELECTOR);
+
+        PBTAExecutor.AuthorizationV1 memory auth;
+        auth.protocolVersion = 1;
+        auth.chainId = block.chainid;
+        auth.executorContract = address(executor);
+        auth.groupKeyId = GROUP_KEY_ID;
+        auth.epoch = EPOCH;
+        auth.policyId = keccak256("PBTA stale-state policy");
+        auth.inputCommitmentRoot = keccak256("PBTA stale-state input root");
+        auth.sessionId = keccak256("PBTA stale-state session");
+        auth.expectedStateVersion = 0;
+        auth.expiry = type(uint64).max;
+        auth.actionHash = keccak256(abi.encode(action.target, action.value, keccak256(action.data)));
+
+        bytes32 firstLeaf = PBTAWorkflow.hashWorkflowLeaf(0, auth.actionHash);
+        bytes32 secondLeaf = PBTAWorkflow.hashWorkflowLeaf(1, auth.actionHash);
+        bytes32 treeRoot = PBTAWorkflow.hashInternalNode(firstLeaf, secondLeaf);
+        auth.workflowRoot = PBTAWorkflow.wrapWorkflowRoot(workflowInstanceId, stepCount, treeRoot);
+
+        // Exercise the same production state-consumption routine used by
+        // executeAuthorization, establishing the post-step-0 state:
+        // nextStepIndex=1 and stateVersion=1.
+        auth.stepIndex = 0;
+        bytes32 firstStepDigest = _expectedDigest(auth);
+        executor.consumeAuthorizationForTest(auth, stepCount, firstStepDigest);
+
+        assertTrue(executor.executedAuthorization(firstStepDigest));
+        assertTrue(executor.executedWorkflowStep(auth.workflowRoot, 0));
+
+        // This step-1 authorization was prepared against version 0, before
+        // step 0 advanced the persisted state to version 1.
+        auth.stepIndex = 1;
+        auth.expectedStateVersion = 0;
+        bytes32[] memory proof = new bytes32[](1);
+        proof[0] = firstLeaf;
+
+        vm.expectRevert(abi.encodeWithSelector(PBTAExecutor.StaleWorkflowState.selector, uint64(0), uint64(1)));
+        executor.validateAuthorization(auth, action, workflowInstanceId, stepCount, proof);
+
+        (uint32 storedStepCount, uint32 nextStepIndex, uint64 stateVersion, bool initialized) =
+            executor.workflowStates(auth.workflowRoot);
+        assertEq(storedStepCount, 2);
+        assertEq(nextStepIndex, 1);
+        assertEq(stateVersion, 1);
+        assertTrue(initialized);
+        assertFalse(executor.executedWorkflowStep(auth.workflowRoot, 1));
+        assertFalse(executor.executedAuthorization(_expectedDigest(auth)));
     }
 
     function _rustFrostSignature() internal pure returns (bytes memory) {
